@@ -128,7 +128,10 @@ fn looks_like_comic(panels: &[Bounds], drafts: &[BalloonDraft], n_lines: usize, 
         // wordless comic: several panels covering most of the page
         return panels.len() >= 2 && panel_area >= page_area * 0.5;
     }
-    (balloons >= 2 && contained_lines * 2 >= n_lines) || (panels.len() >= 2 && balloons >= 1 && panel_area >= page_area * 0.4)
+    let paneled = panels.len() >= 2 && panel_area >= page_area * 0.4;
+    // a page told by captions only: panels, and nearly all the text boxed
+    let captions = paneled && contained.len() >= 2 && contained_lines * 4 >= n_lines * 3;
+    (balloons >= 2 && contained_lines * 2 >= n_lines) || (paneled && balloons >= 1) || captions
 }
 
 #[cfg(test)]
@@ -150,6 +153,8 @@ mod tests {
         assert!(looks_like_comic(&[p, p, p], &[d(KIND_BALLOON, 2), d(KIND_TEXT, 4)], 6, 50_000.0));
         // a page with two photos and a boxed caption is not
         assert!(!looks_like_comic(&[p, p], &[d(KIND_NARRATION, 2), d(KIND_TEXT, 30)], 32, 50_000.0));
+        // panels and captions only (a narrative page)
+        assert!(looks_like_comic(&[p, p, p], &[d(KIND_NARRATION, 2), d(KIND_NARRATION, 3), d(KIND_NARRATION, 4)], 9, 50_000.0));
     }
 
     #[test]

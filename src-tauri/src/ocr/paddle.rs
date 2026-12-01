@@ -221,6 +221,75 @@ impl PaddleOcr {
         Ok(boxes)
     }
 
+    /// Read a squarish box split at its empty columns (vertical columns,
+    /// read top to bottom) or at its empty rows (lines), and keep the
+    /// reading with the best mean confidence, `line` (the box read whole)
+    /// included. Rows or columns inked across ≥ 85 % of the box are a frame
+    /// and count as empty.
+    fn read_split(&self, img: &RgbImage, b: &Bounds, score: f32, line: Option<OcrLine>) -> Result<Vec<OcrLine>, String> {
+        let c = crop(img, b);
+        let (w, h) = c.dimensions();
+        let dark = dark_of(&c);
+        let col: Vec<u32> = (0..w).map(|x| (0..h).filter(|&y| dark[(y * w + x) as usize]).count() as u32).collect();
+        let row: Vec<u32> = (0..h).map(|y| (0..w).filter(|&x| dark[(y * w + x) as usize]).count() as u32).collect();
+        let mut best: (f32, Vec<OcrLine>) = match line {
+            Some(l) => (l.conf, vec![l]),
+            None => (0.0, Vec::new()),
+        };
+        for vertical in [true, false] {
+            let (profile, across) = if vertical { (&col, h) } else { (&row, w) };
+            let spans = ink_spans(profile, across);
+            if spans.len() < 2 {
+                continue;
+            }
+            // each span trimmed to its ink across the split
+            let mut boxes = Vec::new();
+            let mut crops = Vec::new();
+            for &(a, z) in &spans {
+                let inked = |t: u32| (a..z).any(|s| if vertical { dark[(t * w + s) as usize] } else { dark[(s * w + t) as usize] });
+                let ts: Vec<u32> = (0..across).filter(|&t| inked(t) && not_frame(if vertical { &row } else { &col }, t, if vertical { w } else { h })).collect();
+                let (Some(&t0), Some(&t1)) = (ts.first(), ts.last()) else { continue };
+                let pad = (z - a) / 8;
+                let sb = if vertical {
+                    Bounds { x: b.x + a.saturating_sub(pad) as f32, y: b.y + t0.saturating_sub(pad) as f32, w: (z - a + 2 * pad) as f32, h: (t1 + 1 - t0 + 2 * pad) as f32 }
+                } else {
+                    Bounds { x: b.x + t0.saturating_sub(pad) as f32, y: b.y + a.saturating_sub(pad) as f32, w: (t1 + 1 - t0 + 2 * pad) as f32, h: (z - a + 2 * pad) as f32 }
+                };
+                let sc = crop(img, &sb);
+                if vertical {
+                    crops.push(imageops::rotate270(&sc));
+                    crops.push(upright_cells(&sc).map(|(g, _)| g).unwrap_or_else(|| imageops::rotate270(&sc)));
+                } else {
+                    crops.push(sc.clone());
+                    crops.push(sc);
+                }
+                boxes.push(sb);
+            }
+            if boxes.len() < 2 {
+                continue;
+            }
+            let decoded = self.recognize_crops(&crops)?;
+            let mut out = Vec::new();
+            for (k, sb) in boxes.iter().enumerate() {
+                let d = [&decoded[2 * k], &decoded[2 * k + 1]].into_iter().max_by(|p, q| p.conf.total_cmp(&q.conf)).unwrap();
+                let text = d.text();
+                if text.is_empty() {
+                    continue;
+                }
+                let words = if vertical { Vec::new() } else { words_of(d, sb) };
+                out.push(OcrLine { bounds: *sb, text, conf: d.conf, det_score: score, rot: if vertical { 90 } else { 0 }, words });
+            }
+            if out.len() < boxes.len() || out.iter().any(|l| l.conf < MIN_LINE_CONF) {
+                continue;
+            }
+            let mean = out.iter().map(|l| l.conf).sum::<f32>() / out.len() as f32;
+            if mean >= SPLIT_CONF && mean > best.0 {
+                best = (mean, out);
+            }
+        }
+        Ok(best.1)
+    }
+
     /// Recognise a list of crops (already upright). Returns, per crop, the
     /// text, its confidence and the time-step span of every character in
     /// crop pixels.
@@ -228,8 +297,22 @@ impl PaddleOcr {
         let mut order: Vec<usize> = (0..crops.len()).collect();
         let ratio = |c: &RgbImage| c.width() as f32 / c.height().max(1) as f32;
         order.sort_by(|&a, &b| ratio(&crops[a]).total_cmp(&ratio(&crops[b])));
+        // batches run in parallel (the model's own ops use few threads on
+        // such small inputs)
+        use rayon::prelude::*;
+        let batches: Vec<Vec<(usize, Decoded)>> = order.par_chunks(REC_BATCH).map(|chunk| self.recognize_batch(crops, chunk)).collect::<Result<_, String>>()?;
         let mut res: Vec<Decoded> = vec![Decoded::default(); crops.len()];
-        for chunk in order.chunks(REC_BATCH) {
+        for (i, d) in batches.into_iter().flatten() {
+            res[i] = d;
+        }
+        Ok(res)
+    }
+
+    /// Recognise one batch of crops (indices into `crops`, similar ratios).
+    fn recognize_batch(&self, crops: &[RgbImage], chunk: &[usize]) -> Result<Vec<(usize, Decoded)>, String> {
+        let ratio = |c: &RgbImage| c.width() as f32 / c.height().max(1) as f32;
+        let mut res = Vec::with_capacity(chunk.len());
+        {
             let widths: Vec<u32> = chunk
                 .iter()
                 .map(|&i| ((REC_HEIGHT as f32 * ratio(&crops[i])).ceil() as u32).clamp(8, REC_MAX_WIDTH))
@@ -284,7 +367,7 @@ impl PaddleOcr {
                     prev = best;
                 }
                 d.conf = if d.chars.is_empty() { 0.0 } else { conf / d.chars.len() as f32 };
-                res[i] = d;
+                res.push((i, d));
             }
         }
         Ok(res)
@@ -388,6 +471,250 @@ pub fn strip_ruby(c: &mut RgbImage, vertical: bool) {
     }
 }
 
+/// Confidence the upright-cells reading of a Japanese column may lose
+/// against the rotated column and still be preferred.
+const CELLS_CONF_MARGIN: f32 = 0.15;
+/// A squarish CJK box read whole with less confidence than this is also
+/// read split into columns or lines (see `read_split`).
+const SPLIT_CONF: f32 = 0.8;
+
+/// Spans of a projection profile (ink per column or row of a box, `across`
+/// pixels long each) parted by empty gaps of at least 1/40 of the profile
+/// and 3 px. Steps with little ink (≤ 12 % of the most inked one: speed
+/// lines, screentone) or inked across ≥ 85 % (a frame) count as empty;
+/// spans much narrower than the widest (a frame line, a stray mark) are
+/// dropped.
+fn ink_spans(profile: &[u32], across: u32) -> Vec<(u32, u32)> {
+    let n = profile.len() as u32;
+    let full = |v: u32| v as f32 >= across as f32 * 0.85;
+    let peak = profile.iter().copied().filter(|&v| !full(v)).max().unwrap_or(0);
+    let ink = |i: u32| {
+        let v = profile[i as usize];
+        v as f32 > peak as f32 * 0.12 && !full(v)
+    };
+    let min_gap = (n / 40).max(3);
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if !ink(i) {
+            i += 1;
+            continue;
+        }
+        let a = i;
+        while i < n && ink(i) {
+            i += 1;
+        }
+        match spans.last_mut() {
+            Some(last) if a - last.1 < min_gap => last.1 = i,
+            _ => spans.push((a, i)),
+        }
+    }
+    let widest = spans.iter().map(|&(a, z)| z - a).max().unwrap_or(0);
+    spans.retain(|&(a, z)| (z - a) as f32 >= widest as f32 * 0.4);
+    spans
+}
+
+/// Whether step `t` of a profile (ink per row or column over `full`
+/// pixels) is not a frame line, inked across ≥ 85 %.
+fn not_frame(profile: &[u32], t: u32, full: u32) -> bool {
+    (profile[t as usize] as f32) < full as f32 * 0.85
+}
+
+/// A vertical Japanese column re-laid as a horizontal line of upright
+/// glyphs, read by the recognition model like horizontal text.
+///
+/// The column's main band (the widest run of inked x, furigana excluded) is
+/// cut into glyph cells at the empty rows; pieces of one glyph (kanji with
+/// separate parts, the dots of …) are merged while the union stays within
+/// about one glyph (the band width). Vertical-only forms that are tall and
+/// thin (ー, 〜 and the dots of ︙) are turned to their horizontal form. The
+/// cells are pasted side by side, centred, on the background. Also returns
+/// the x spans of the cells turned from a straight vertical stroke (ー or ―,
+/// which the model reads as 一, see [`fix_turned_strokes`]). `None` when the
+/// column has no clear band or a single glyph.
+pub fn upright_cells(c: &RgbImage) -> Option<(RgbImage, Vec<(f32, f32)>)> {
+    let (w, h) = c.dimensions();
+    if w < 6 || h < 6 {
+        return None;
+    }
+    let lum = |p: &image::Rgb<u8>| (p[0] as u32 * 3 + p[1] as u32 * 6 + p[2] as u32) / 10;
+    let dark = |x: u32, y: u32| lum(c.get_pixel(x, y)) < 128;
+    let col: Vec<u32> = (0..w).map(|x| (0..h).filter(|&y| dark(x, y)).count() as u32).collect();
+    let min_ink = ((h as f32) * 0.02).max(1.0) as u32;
+    // main band: the run of inked x with the most ink (gaps of 1 px bridged)
+    let mut best: Option<(u32, u32, u32)> = None;
+    let mut x = 0;
+    while x < w {
+        if col[x as usize] < min_ink {
+            x += 1;
+            continue;
+        }
+        let s = x;
+        let mut ink = 0;
+        while x < w && (col[x as usize] >= min_ink || (x + 1 < w && col[x as usize + 1] >= min_ink)) {
+            ink += col[x as usize];
+            x += 1;
+        }
+        if best.is_none_or(|b| ink > b.2) {
+            best = Some((s, x, ink));
+        }
+    }
+    let (x0, x1, _) = best?;
+    let cw = x1 - x0;
+    if cw < 4 {
+        return None;
+    }
+    // inked rows of the band → glyph cells; a row dark across nearly the
+    // whole crop (padding included) is a panel border or a balloon edge
+    // caught by the detection box, not a glyph
+    let border = |y: u32| (0..w).filter(|&x| dark(x, y)).count() as f32 >= w as f32 * 0.85;
+    let row_ink = |y: u32| !border(y) && (x0..x1).any(|x| dark(x, y));
+    let mut cells: Vec<(u32, u32)> = Vec::new();
+    let mut y = 0;
+    while y < h {
+        if !row_ink(y) {
+            y += 1;
+            continue;
+        }
+        let s = y;
+        while y < h && row_ink(y) {
+            y += 1;
+        }
+        match cells.last_mut() {
+            Some(last) if (y - last.0) as f32 <= cw as f32 * 1.08 => last.1 = y,
+            _ => cells.push((s, y)),
+        }
+    }
+    if cells.len() < 2 {
+        return None;
+    }
+    let bg = c.pixels().max_by_key(|p| lum(p)).copied().unwrap_or(image::Rgb([255, 255, 255]));
+    // glyph pitch and line height as in a horizontal line the model reads
+    // well: text about 60 % of the height
+    let side = (cw as f32 * 1.25).round() as u32;
+    let line_h = (cw as f32 * 1.7).round() as u32;
+    let mut out = RgbImage::from_pixel(side * (cells.len() as u32 + 1), line_h, bg);
+    let mut strokes = Vec::new();
+    for (k, &(a, b)) in cells.iter().enumerate() {
+        let mut g = imageops::crop_imm(c, x0, a, cw, b - a).to_image();
+        let d = dark_of(&g);
+        let form = is_vertical_form(&g, &d);
+        if form || is_vertical_bracket(&g, &d) {
+            // turned counter-clockwise: ﹁ → 「, ﹂ → 」, ︙ → …
+            g = imageops::rotate270(&g);
+            if form && is_one_stroke(&g) {
+                let x = (side / 2 + k as u32 * side) as f32;
+                strokes.push((x, x + side as f32));
+            }
+        }
+        let (gw, gh) = g.dimensions();
+        let gx = side / 2 + k as u32 * side + side.saturating_sub(gw) / 2;
+        let gy = line_h.saturating_sub(gh) / 2;
+        for (px, py, p) in g.enumerate_pixels() {
+            if gx + px < out.width() && gy + py < line_h && lum(p) < lum(&bg) {
+                out.put_pixel(gx + px, gy + py, *p);
+            }
+        }
+    }
+    Some((out, strokes))
+}
+
+/// One unbroken run of inked columns (a turned stroke, not turned dots).
+fn is_one_stroke(g: &RgbImage) -> bool {
+    let d = dark_of(g);
+    let (w, h) = g.dimensions();
+    let inked: Vec<bool> = (0..w).map(|x| (0..h).any(|y| d[(y * w + x) as usize])).collect();
+    inked.windows(2).filter(|p| p[0] != p[1]).count() <= 2
+}
+
+/// Text of a cells reading where every 一 decoded over a turned straight
+/// stroke becomes ー after kana (long vowel mark) and ― elsewhere (dash).
+fn fix_turned_strokes(d: &Decoded, strokes: &[(f32, f32)]) -> String {
+    let is_kana = |c: char| matches!(c as u32, 0x3041..=0x30FF);
+    let mut out = String::new();
+    for (ch, x0, x1) in &d.chars {
+        let cx = (x0 + x1) / 2.0;
+        if ch == "一" && strokes.iter().any(|&(a, b)| cx >= a && cx < b) {
+            let after_kana = out.chars().last().is_some_and(is_kana);
+            out.push(if after_kana { 'ー' } else { '―' });
+        } else {
+            out.push_str(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn dark_of(g: &RgbImage) -> Vec<bool> {
+    g.pixels().map(|p| (p[0] as u32 * 3 + p[1] as u32 * 6 + p[2] as u32) / 10 < 128).collect()
+}
+
+/// A glyph cell holding a vertical-only form: tall and thin ink that is one
+/// unbroken stroke (ー, 〜) or three or more dots in a row (︙).
+fn is_vertical_form(g: &RgbImage, dark: &[bool]) -> bool {
+    let (w, h) = g.dimensions();
+    let xs: Vec<u32> = (0..w).filter(|&x| (0..h).any(|y| dark[(y * w + x) as usize])).collect();
+    let (Some(&ix0), Some(&ix1)) = (xs.first(), xs.last()) else { return false };
+    let ink_w = ix1 + 1 - ix0;
+    if (ink_w as f32) > (w.max(h) as f32) * 0.35 || h < ink_w * 2 {
+        return false;
+    }
+    // runs of inked rows
+    let mut runs = 0;
+    let mut longest = 0;
+    let mut y = 0;
+    while y < h {
+        if !(0..w).any(|x| dark[(y * w + x) as usize]) {
+            y += 1;
+            continue;
+        }
+        let s = y;
+        while y < h && (0..w).any(|x| dark[(y * w + x) as usize]) {
+            y += 1;
+        }
+        runs += 1;
+        longest = longest.max(y - s);
+    }
+    // one straight stroke: the ink centre of every row stays put (く, し and
+    // other one-stroke kana bend)
+    let centres: Vec<f32> = (0..h)
+        .filter_map(|y| {
+            let xs: Vec<u32> = (0..w).filter(|&x| dark[(y * w + x) as usize]).collect();
+            (!xs.is_empty()).then(|| (xs[0] + xs[xs.len() - 1]) as f32 / 2.0)
+        })
+        .collect();
+    let drift = centres.iter().cloned().fold(f32::MIN, f32::max) - centres.iter().cloned().fold(f32::MAX, f32::min);
+    let straight = drift <= (ink_w as f32 * 0.5).max(2.0);
+    (runs == 1 && straight && longest as f32 >= h as f32 * 0.9) || (runs >= 3 && longest < h / 3)
+}
+
+/// A glyph cell holding a vertical corner bracket (﹁ ﹂, the vertical
+/// forms of 「 」): a wide, short stroke with a hook at one end only. 一
+/// (a stroke alone) and shapes hooked at both ends are not.
+fn is_vertical_bracket(g: &RgbImage, dark: &[bool]) -> bool {
+    let (w, h) = g.dimensions();
+    let height = |x: u32| {
+        let ys: Vec<u32> = (0..h).filter(|&y| dark[(y * w + x) as usize]).collect();
+        ys.last().map_or(0, |&b| b + 1 - ys[0])
+    };
+    let xs: Vec<u32> = (0..w).filter(|&x| height(x) > 0).collect();
+    let (Some(&x0), Some(&x1)) = (xs.first(), xs.last()) else { return false };
+    let ink_w = x1 + 1 - x0;
+    let ys: Vec<u32> = (0..h).filter(|&y| (0..w).any(|x| dark[(y * w + x) as usize])).collect();
+    let ink_h = ys.last().map_or(0, |&b| b + 1 - ys[0]);
+    if (ink_w as f32) < w as f32 * 0.5 || (ink_h as f32) > ink_w as f32 * 0.75 {
+        return false;
+    }
+    // stroke thickness in the middle, hook height at each end
+    let mid: Vec<u32> = (x0 + ink_w / 3..x1 + 1 - ink_w / 3).map(height).filter(|&v| v > 0).collect();
+    let Some(&stroke) = mid.iter().min() else { return false };
+    let k = (ink_w / 6).max(1);
+    let end = |r: std::ops::Range<u32>| r.map(height).max().unwrap_or(0);
+    let (left, right) = (end(x0..x0 + k), end(x1 + 1 - k..x1 + 1));
+    let hook = |v: u32| v as f32 >= stroke as f32 * 2.5;
+    let flat = |v: u32| v as f32 <= stroke as f32 * 1.6;
+    mid.iter().all(|&v| flat(v)) && ((hook(left) && flat(right)) || (hook(right) && flat(left)))
+}
+
 /// Drop furigana detected as lines of their own: a thin vertical line just
 /// right of a column at least 1.6× thicker that spans it, or a thin
 /// horizontal line just above a thicker line.
@@ -403,13 +730,14 @@ pub fn drop_ruby_lines(lines: Vec<OcrLine>) -> Vec<OcrLine> {
                 let (ta, tb) = (thick(a), thick(b));
                 let (ab, bb) = (&a.bounds, &b.bounds);
                 if a.rot != 0 {
-                    // ruby right of the column, within its height
+                    // ruby right of the column, within its height (detection
+                    // boxes are padded: the ruby box may overlap the column's)
                     let gap = ab.x - bb.x1();
-                    gap > -ta * 0.5 && gap < tb * 0.4 && ab.y >= bb.y - tb && ab.y1() <= bb.y1() + tb
+                    gap > -ta && gap < tb * 0.4 && ab.cx() > bb.cx() + tb * 0.25 && ab.y >= bb.y - tb && ab.y1() <= bb.y1() + tb
                 } else {
                     // ruby above the line, within its width
                     let gap = bb.y - ab.y1();
-                    gap > -ta * 0.5 && gap < tb * 0.4 && ab.x >= bb.x - tb && ab.x1() <= bb.x1() + tb
+                    gap > -ta && gap < tb * 0.4 && ab.cy() < bb.cy() - tb * 0.25 && ab.x >= bb.x - tb && ab.x1() <= bb.x1() + tb
                 }
             })
         })
@@ -449,7 +777,26 @@ impl OcrEngine for PaddleOcr {
         self.id.clone()
     }
 
+    /// Recognise a page, turned straight first when it is skewed (see
+    /// `deskew`); the boxes are given on the page as it is.
     fn recognize(&self, img: &RgbImage) -> Result<OcrPage, String> {
+        let skew = if std::env::var_os("PDFXRAY_NO_DESKEW").is_some() { None } else { super::deskew::estimate_skew(img) };
+        let Some(skew) = skew else { return self.recognize_upright(img) };
+        let phi = -skew;
+        let mut page = self.recognize_upright(&super::deskew::rotate(img, phi))?;
+        let (w, h) = img.dimensions();
+        for l in &mut page.lines {
+            l.bounds = super::deskew::unrotate_bounds(&l.bounds, phi, w, h);
+            for wd in &mut l.words {
+                wd.bounds = super::deskew::unrotate_bounds(&wd.bounds, phi, w, h);
+            }
+        }
+        Ok(page)
+    }
+}
+
+impl PaddleOcr {
+    fn recognize_upright(&self, img: &RgbImage) -> Result<OcrPage, String> {
         let t0 = Instant::now();
         let boxes = self.detect(img)?;
         let detect_ms = t0.elapsed().as_millis() as u64;
@@ -457,43 +804,74 @@ impl OcrEngine for PaddleOcr {
 
         // upright crops first; tall boxes also as ±90° rotations
         let mut crops: Vec<RgbImage> = Vec::with_capacity(boxes.len());
-        let mut variants: Vec<Vec<(usize, u16)>> = Vec::with_capacity(boxes.len());
+        let mut variants: Vec<Vec<(usize, u16, bool)>> = Vec::with_capacity(boxes.len());
+        // x spans of the turned strokes of each box's cells reading
+        let mut strokes: Vec<Vec<(f32, f32)>> = Vec::with_capacity(boxes.len());
         for (b, _) in &boxes {
             let mut c = crop(img, b);
+            let vertical = b.h > b.w * VERTICAL_RATIO;
             if self.cjk {
-                strip_ruby(&mut c, b.h > b.w * VERTICAL_RATIO);
+                strip_ruby(&mut c, vertical);
             }
-            let mut v = vec![(crops.len(), 0u16)];
-            if b.h > b.w * VERTICAL_RATIO {
+            let mut v = vec![(crops.len(), 0u16, false)];
+            if vertical {
                 // reading top→bottom (rot 90): turn the crop counter-clockwise
-                v.push((crops.len() + 1, 90));
-                v.push((crops.len() + 2, 270));
+                v.push((crops.len() + 1, 90, false));
+                v.push((crops.len() + 2, 270, false));
+                let cells = if self.cjk { upright_cells(&c) } else { None };
                 crops.push(c.clone());
                 crops.push(imageops::rotate270(&c));
                 crops.push(imageops::rotate90(&c));
+                if let Some((cells, st)) = cells {
+                    v.push((crops.len(), 90, true));
+                    crops.push(cells);
+                    strokes.push(st);
+                } else {
+                    strokes.push(Vec::new());
+                }
             } else {
                 crops.push(c);
+                strokes.push(Vec::new());
             }
             variants.push(v);
         }
         let decoded = self.recognize_crops(&crops)?;
 
         let mut lines = Vec::new();
-        for ((b, score), v) in boxes.iter().zip(&variants) {
-            let (best, rot) = v
+        for (((b, score), v), st) in boxes.iter().zip(&variants).zip(&strokes) {
+            let mut text = None;
+            let (mut best, mut rot) = v
                 .iter()
-                .map(|&(i, r)| (&decoded[i], r))
+                .filter(|&&(_, _, cells)| !cells)
+                .map(|&(i, r, _)| (&decoded[i], r))
                 .max_by(|a, b| {
                     // prefer the reading with more characters when the confidence is equal
                     (a.0.conf * (a.0.chars.len().min(3) as f32)).total_cmp(&(b.0.conf * (b.0.chars.len().min(3) as f32)))
                 })
                 .unwrap();
-            let text = best.text();
-            if text.is_empty() || best.conf < MIN_LINE_CONF {
-                continue;
+            // Japanese column re-laid as upright glyphs: the model reads
+            // horizontal Japanese better (small kana, dense kanji), so it wins
+            // unless clearly less confident than the rotated column
+            if let Some(&(i, _, _)) = v.iter().find(|&&(_, _, cells)| cells) {
+                let c = &decoded[i];
+                if !c.text().is_empty() && c.conf >= best.conf - CELLS_CONF_MARGIN {
+                    best = c;
+                    rot = 90;
+                    text = Some(fix_turned_strokes(c, st));
+                }
             }
-            let words = if rot == 0 { words_of(best, b) } else { Vec::new() };
-            lines.push(OcrLine { bounds: *b, text, conf: best.conf, det_score: *score, rot, words });
+            let text = text.unwrap_or_else(|| best.text());
+            let line = (!text.is_empty() && best.conf >= MIN_LINE_CONF).then(|| {
+                let words = if rot == 0 { words_of(best, b) } else { Vec::new() };
+                OcrLine { bounds: *b, text, conf: best.conf, det_score: *score, rot, words }
+            });
+            // a squarish box read with little confidence may hold a block of
+            // short columns or lines (a 2×2 caption): read again split
+            if self.cjk && rot == 0 && b.w < b.h * VERTICAL_RATIO && best.conf < SPLIT_CONF {
+                lines.extend(self.read_split(img, b, *score, line)?);
+            } else {
+                lines.extend(line);
+            }
         }
         if self.cjk {
             lines = drop_ruby_lines(lines);
@@ -585,8 +963,107 @@ mod tests {
             l(142.0, 150.0, 14.0, 40.0, 90, "ruby"),
             l(40.0, 100.0, 40.0, 300.0, 90, "next column"),
             l(300.0, 100.0, 14.0, 60.0, 90, "small but alone"),
+            // padded detection boxes: the ruby box overlaps the column's
+            l(500.0, 100.0, 60.0, 300.0, 90, "padded column"),
+            l(535.0, 120.0, 30.0, 80.0, 90, "overlapping ruby"),
         ];
         let kept: Vec<String> = drop_ruby_lines(lines).into_iter().map(|l| l.text).collect();
-        assert_eq!(kept, vec!["column", "next column", "small but alone"]);
+        assert_eq!(kept, vec!["column", "next column", "small but alone", "padded column"]);
+    }
+
+    #[test]
+    fn column_is_relaid_as_upright_cells() {
+        // 6 glyphs of 32×20 px in a 40 px band, ruby beside: cells side by side
+        let img = column_with_ruby();
+        let (out, strokes) = upright_cells(&img).expect("cells");
+        assert!(strokes.is_empty());
+        let side = (32.0f32 * 1.25).round() as u32;
+        assert_eq!(out.height(), (32.0f32 * 1.7).round() as u32);
+        assert_eq!(out.width(), side * 7);
+    }
+
+    #[test]
+    fn vertical_long_vowel_mark_is_turned() {
+        // a 4 px wide, 30 px tall stroke in a 32 px cell
+        let mut g = RgbImage::from_pixel(32, 32, image::Rgb([255, 255, 255]));
+        for y in 1..31 {
+            for x in 14..18 {
+                g.put_pixel(x, y, image::Rgb([0, 0, 0]));
+            }
+        }
+        assert!(is_vertical_form(&g, &dark_of(&g)));
+        // く (a bent stroke) stays upright
+        let mut ku = RgbImage::from_pixel(32, 32, image::Rgb([255, 255, 255]));
+        for y in 1..31u32 {
+            let x = 8 + (15 - (y as i32 - 16).abs()) as u32 / 2;
+            for dx in 0..4 {
+                ku.put_pixel(x + dx, y, image::Rgb([0, 0, 0]));
+            }
+        }
+        assert!(!is_vertical_form(&ku, &dark_of(&ku)));
+        // "!" (stroke and dot) stays upright
+        for x in 14..18 {
+            g.put_pixel(x, 24, image::Rgb([255, 255, 255]));
+            g.put_pixel(x, 25, image::Rgb([255, 255, 255]));
+        }
+        assert!(!is_vertical_form(&g, &dark_of(&g)));
+    }
+
+    #[test]
+    fn caption_block_splits_into_columns() {
+        // two glyph columns 40 px wide, a frame line at the left, light
+        // speed lines everywhere
+        let mut p = vec![3u32; 140];
+        for v in &mut p[2..5] {
+            *v = 190;
+        }
+        for i in (20..60).chain(80..120) {
+            p[i] = 60;
+        }
+        p[38] = 4; // a gap inside a glyph, too thin to split it
+        assert_eq!(ink_spans(&p, 200), vec![(20, 60), (80, 120)]);
+        // one glyph only: no split
+        assert_eq!(ink_spans(&p[..70], 200).len(), 1);
+    }
+
+    #[test]
+    fn turned_strokes_become_dashes() {
+        let d = Decoded {
+            chars: vec![("ス".into(), 0.0, 10.0), ("一".into(), 12.0, 18.0), ("先".into(), 20.0, 30.0), ("一".into(), 32.0, 38.0), ("一".into(), 50.0, 56.0)],
+            conf: 0.9,
+        };
+        // strokes at the 2nd and 4th cell; the last 一 is a real kanji
+        assert_eq!(fix_turned_strokes(&d, &[(10.0, 20.0), (30.0, 40.0)]), "スー先―一");
+    }
+
+    #[test]
+    fn vertical_corner_bracket_is_recognised() {
+        // a 28 px stroke: 一, not a bracket
+        let mut g = RgbImage::from_pixel(32, 32, image::Rgb([255, 255, 255]));
+        let black = image::Rgb([0, 0, 0]);
+        for x in 2..30 {
+            for y in 8..11 {
+                g.put_pixel(x, y, black);
+            }
+        }
+        assert!(!is_vertical_bracket(&g, &dark_of(&g)), "一 is not a bracket");
+        // ﹁: hook down at the right end
+        for y in 8..20 {
+            for x in 27..30 {
+                g.put_pixel(x, y, black);
+            }
+        }
+        assert!(is_vertical_bracket(&g, &dark_of(&g)));
+        // turned counter-clockwise it is 「: left stroke, hook on top
+        let r = imageops::rotate270(&g);
+        assert_eq!(r.get_pixel(9, 20)[0], 0, "left stroke");
+        assert_eq!(r.get_pixel(15, 3)[0], 0, "top hook");
+        // hooks at both ends (コ-like) are not a bracket
+        for y in 8..20 {
+            for x in 2..5 {
+                g.put_pixel(x, y, black);
+            }
+        }
+        assert!(!is_vertical_bracket(&g, &dark_of(&g)));
     }
 }

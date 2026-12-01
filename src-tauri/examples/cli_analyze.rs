@@ -21,7 +21,7 @@
 //! thresholds with the snapshot's strategy/priority, and default automatic
 //! settings. See `pdf_xray_lib::eval`.
 //!
-//!   cli_analyze --ocr IMAGE [--models DIR] [--det-max-side N] [--lang latin|ja] [--ref FILE] [--dpi N [--text]] [--json]
+//!   cli_analyze --ocr IMAGE [--models DIR] [--det-max-side N] [--lang latin|ja|zh|ko] [--ref FILE] [--dpi N [--text]] [--json]
 //!
 //! runs the OCR engine on an image and prints the recognised lines (box in
 //! pixels, detection score / recognition confidence, text). `--ref` scores

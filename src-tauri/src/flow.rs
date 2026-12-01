@@ -340,6 +340,12 @@ pub struct ParDraft {
     pub joins: Vec<JoinDraft>,
 }
 
+/// Text in capitals: at least three letters, none lower-case.
+fn is_caps_line(text: &str) -> bool {
+    let letters: Vec<char> = text.chars().filter(|c| c.is_alphabetic()).collect();
+    letters.len() >= 3 && letters.iter().all(|c| !c.is_lowercase()) && letters.iter().any(|c| c.is_uppercase())
+}
+
 /// Decide whether `next` continues the paragraph ending with `prev`.
 pub fn can_continue(prev: &Unit, next: &Unit) -> bool {
     if !(prev.last_in_block && next.first_in_block) {
@@ -360,6 +366,11 @@ pub fn can_continue(prev: &Unit, next: &Unit) -> bool {
         return false;
     }
     if starts_with_bullet(&next.text) {
+        return false;
+    }
+    // a lone short line in capitals is a title, even when its size does not
+    // set it apart (OCR of a bold sans heading over a serif body)
+    if prev.rows == 1 && !prev.last_line_full && is_caps_line(&prev.text) {
         return false;
     }
     if hy || starts_lowercase(&next.text) {
@@ -412,4 +423,18 @@ pub fn stitch(units: &[Unit], enable: bool, keep_hard: bool) -> Vec<ParDraft> {
         }
     }
     pars
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capital_lines_are_titles() {
+        assert!(is_caps_line("THE SHAPE OF THE DUMMY"));
+        assert!(is_caps_line("CHAPTER 3: ORIGINS"));
+        assert!(!is_caps_line("The shape of the dummy"));
+        assert!(!is_caps_line("A 1"));
+        assert!(!is_caps_line("魔王の真名は"));
+    }
 }

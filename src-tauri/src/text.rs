@@ -92,6 +92,16 @@ pub enum Hyphen {
     Hard,
 }
 
+/// Letters and digits of a text, a kanji / kana / hangul syllable counting
+/// as two (one of them is a word, or most of one): text with fewer than two
+/// is a stray mark (comic pages drop it), but "死" or "目" alone is speech.
+pub fn text_weight(s: &str) -> usize {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| if is_cjk(c) || ('\u{AC00}'..='\u{D7AF}').contains(&c) { 2 } else { 1 })
+        .sum()
+}
+
 /// Chinese / Japanese characters and punctuation (kana, kanji, CJK symbols,
 /// full-width forms): text written without spaces between words.
 pub fn is_cjk(c: char) -> bool {
@@ -380,6 +390,14 @@ mod tests {
     #[test]
     fn ligatures() {
         assert_eq!(normalize_fragment("e\u{FB03}cient\n"), "efficient");
+    }
+
+    #[test]
+    fn one_kanji_weighs_as_a_word() {
+        assert_eq!(text_weight("死…!?"), 2);
+        assert_eq!(text_weight("a."), 1);
+        assert_eq!(text_weight("말"), 2);
+        assert_eq!(text_weight("OK!"), 2);
     }
 
     #[test]

@@ -12,6 +12,7 @@
 //! - [`metrics`]: character / word error rates used by the OCR snapshots.
 
 pub mod classify;
+pub mod deskew;
 pub mod metrics;
 pub mod models;
 pub mod paddle;

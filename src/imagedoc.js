@@ -123,7 +123,14 @@ export async function zipEntryBlob(blob, entry) {
 /** ComicInfo.xml: reading direction, language and title, when declared. */
 export function parseComicInfo(xml) {
   const tag = (t) => (new RegExp(`<${t}>([^<]*)</${t}>`, 'i').exec(xml) || [])[1]?.trim() || null;
-  return { rtl: /^YesAndRightToLeft$/i.test(tag('Manga') || ''), language: tag('LanguageISO'), title: tag('Title') };
+  const manga = tag('Manga');
+  return {
+    rtl: /^YesAndRightToLeft$/i.test(manga || ''),
+    // false only when ComicInfo explicitly says it is not a manga
+    manga: manga ? !/^No$/i.test(manga) : null,
+    language: tag('LanguageISO'),
+    title: tag('Title'),
+  };
 }
 
 /** True when a file starts like a zip archive. */

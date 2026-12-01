@@ -55,8 +55,10 @@ const state = {
   ocrResults: new Map(),     // pageNum → { page, items, scale, dpi } from `ocr_page`
   pageModes: new Map(),      // pageNum → 'text'|'ocr' (overrides the document mode)
   ocrDeclined: false,        // the user refused the model download in this session
+  docLangHint: null,         // 'ja' | 'zh' | 'ko' when file name, title or ComicInfo say so
   ocrFailed: new Set(),      // pages whose OCR failed (not retried by the background queue)
   ocrWorker: null,           // load token of the running background OCR queue, or null
+  ocrInFlight: new Set(),    // pages being recognised right now
   ocrStats: { done: 0, t0: 0, lastAnalysis: 0 },
   analysisSeq: 0,            // only the latest analysis result is applied
   extractionDone: false,
@@ -176,7 +178,7 @@ function cacheElements() {
     progressEta: 'progress-eta', progressBar: 'progress-bar',
     btnSnapshot: 'btn-snapshot', snapshotDialog: 'snapshot-dialog', snapPage: 'snap-page', snapSettings: 'snap-settings',
     snapNote: 'snap-note', snapPng: 'snap-png', autoHint: 'auto-hint',
-    selectOcrDoc: 'select-ocr-doc', selectOcrPage: 'select-ocr-page', ocrPageKind: 'ocr-page-kind', ocrHint: 'ocr-hint', selectComicDir: 'select-comic-dir',
+    selectOcrDoc: 'select-ocr-doc', selectOcrPage: 'select-ocr-page', ocrPageKind: 'ocr-page-kind', ocrHint: 'ocr-hint', selectComicDir: 'select-comic-dir', selectOcrLang: 'select-ocr-lang', ocrLangVal: 'ocr-lang-val',
     ocrModelsDialog: 'ocr-models-dialog', ocrModelsWhy: 'ocr-models-why', ocrModelsFiles: 'ocr-models-files',
     ocrModelsWhere: 'ocr-models-where', snapOcr: 'snap-ocr', snapOcrText: 'snap-ocr-text',
     snapOcrTextLayerLabel: 'snap-ocr-textlayer-label',
@@ -232,6 +234,17 @@ function registerEvents() {
     applyTextSources();
   });
   el.selectComicDir.addEventListener('change', runAnalysis);
+  el.selectOcrLang.addEventListener('change', () => {
+    // another model: the pages are recognised again
+    const lang = ocrLang();
+    for (const [p, r] of state.ocrResults) if (r.lang !== lang) state.ocrResults.delete(p);
+    state.ocrFailed.clear();
+    state.ocrDeclined = false;
+    if (lang === 'ja') el.selectComicDir.value = 'rtl';
+    else if (lang === 'ko' || lang === 'zh') el.selectComicDir.value = 'ltr';
+    refreshOcrLang();
+    applyTextSources();
+  });
   el.snapOcrText.addEventListener('input', () => {
     el.snapshotDialog.querySelector('input[name="ocrref"][value="user"]').checked = true;
   });
@@ -518,6 +531,7 @@ async function loadDocument(name, open) {
     state.pageModes.clear();
     state.ocrFailed.clear();
     state.ocrWorker = null;
+    state.docLangHint = await detectDocLanguage(name, doc);
     state.pageResults.clear();
     state.paraById.clear();
     state.doc = null;
@@ -533,6 +547,10 @@ async function loadDocument(name, open) {
       if (doc.info?.rtl) el.selectComicDir.value = 'rtl';
       if (doc.failed.size) setStatus(`${doc.failed.size} immagini non leggibili (${[...doc.failed.keys()].slice(0, 3).map(i => doc.source.pages[i].name).join(', ')}${doc.failed.size > 3 ? '…' : ''})`, 'warn');
     }
+
+    // Japanese (manga): right-to-left unless ComicInfo says otherwise
+    if (ocrLang() === 'ja' && !(doc.isImageDocument && doc.info?.manga === false)) el.selectComicDir.value = 'rtl';
+    refreshOcrLang();
 
     el.txtPageTotal.textContent = state.totalPageCount;
     el.inputPageNum.value = 1;
@@ -664,20 +682,30 @@ function ocrQueue() {
   const out = [];
   for (let k = 0; k < n; k++) {
     const p = ((state.pageNum - 1 + k) % n) + 1;
-    if (usesOcr(effectiveMode(p)) && !state.ocrResults.has(p) && !state.ocrFailed.has(p)) out.push(p);
+    if (usesOcr(effectiveMode(p)) && !state.ocrResults.has(p) && !state.ocrFailed.has(p) && !state.ocrInFlight.has(p)) out.push(p);
   }
   return out;
 }
 
 /** Rasterise and recognise one page; its input switches to the OCR text. */
 async function ocrOnePage(p, token) {
-  const total = state.ocrStats.done + ocrQueue().length;
+  state.ocrInFlight.add(p);
+  try {
+    return await ocrOnePageNow(p, token);
+  } finally {
+    state.ocrInFlight.delete(p);
+  }
+}
+
+async function ocrOnePageNow(p, token) {
+  const total = state.ocrStats.done + ocrQueue().length + state.ocrInFlight.size;
   progressOcr(state.ocrStats.done, total, p, state.ocrStats.t0);
   try {
     const raster = await rasterizePage(state.pdfDoc, p, OCR_DPI);
-    const res = await recognizeCanvas(window.__TAURI__.core.invoke, raster);
-    if (token !== state.loadToken) return false;
-    state.ocrResults.set(p, { ...res, dpi: raster.dpi });
+    const lang = ocrLang();
+    const res = await recognizeCanvas(window.__TAURI__.core.invoke, raster, lang);
+    if (token !== state.loadToken || lang !== ocrLang()) return false;
+    state.ocrResults.set(p, { ...res, dpi: raster.dpi, lang });
   } catch (err) {
     console.error('OCR failed on page ' + p, err);
     state.ocrFailed.add(p);
@@ -691,21 +719,30 @@ async function ocrOnePage(p, token) {
 }
 
 /**
- * Background OCR of the remaining pages. The queue is re-read after every
- * page, so moving to a page not recognised yet makes it the next one, and a
- * change of mode adds or removes pages. The layout is re-analysed when a
- * page near the one being read is done (and at least every 20 s), then once
- * more at the end.
+ * Pages recognised at the same time by the background OCR: the inference
+ * already spreads over the cores, but rasterising, transferring the pixels
+ * and the comic analysis leave them idle part of the time, so a second
+ * page overlaps with the first on CPUs with 8 threads or more (each page
+ * in flight holds its raster, ~64 MB at 300 DPI).
+ */
+const OCR_LANES = (navigator.hardwareConcurrency || 4) >= 8 ? 2 : 1;
+
+/**
+ * Background OCR of the remaining pages, `OCR_LANES` pages at a time. The
+ * queue is re-read after every page, so moving to a page not recognised yet
+ * makes it the next one, and a change of mode adds or removes pages. The
+ * layout is re-analysed when a page near the one being read is done (and at
+ * least every 20 s), then once more at the end.
  */
 async function ocrBackground(token) {
   if (state.ocrWorker === token) return; // already running: it reads the queue again after each page
   state.ocrWorker = token;
   if (!state.ocrStats.t0) state.ocrStats = { done: 0, t0: performance.now(), lastAnalysis: 0 };
-  try {
+  const lane = async () => {
     for (;;) {
       if (token !== state.loadToken) return;
       const p = ocrQueue()[0];
-      if (!p) break;
+      if (!p) return;
       const ok = await ocrOnePage(p, token);
       if (token !== state.loadToken) return;
       const near = p >= state.pageNum - 1 && p <= state.pageNum + 2;
@@ -714,6 +751,10 @@ async function ocrBackground(token) {
         await runAnalysis(false);
       }
     }
+  };
+  try {
+    await Promise.all(Array.from({ length: OCR_LANES }, lane));
+    if (token !== state.loadToken) return;
   } finally {
     if (state.ocrWorker === token) state.ocrWorker = null;
   }
@@ -749,8 +790,66 @@ function progressOcr(done, total, pageNum, t0) {
 /** " · OCR k/N in corso" while the background queue runs. */
 function ocrStatusSuffix() {
   if (state.ocrWorker !== state.loadToken) return '';
-  const left = ocrQueue().length;
+  const left = ocrQueue().length + state.ocrInFlight.size;
   return left ? ` · OCR in corso: ${left} pagine in coda` : '';
+}
+
+const KANA_RE = /[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f]/;
+const HAN_RE = /[\u3400-\u4dbf\u4e00-\u9fff]/;
+const HANGUL_RE = /[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]/;
+
+/** Language code ('ja' | 'zh' | 'ko') of a language tag such as "ja-JP". */
+function ocrLangOfTag(tag) {
+  const t = String(tag || '').toLowerCase();
+  return t.startsWith('ja') ? 'ja' : t.startsWith('zh') ? 'zh' : t.startsWith('ko') ? 'ko' : null;
+}
+
+// Common characters written only in simplified Chinese (their Japanese and
+// traditional forms differ: 话/話, 说/説, 这/這…)
+const SIMPLIFIED_RE = /[这们个来说话时国过还没对发后会动长问门间见现让认关开头实点经样么吗东车马鸟鱼书买卖页题网电视龙风飞爱儿气战杀将师剑术灵魔帅帝闻传记录续卷册讲读写语诗]/;
+
+/**
+ * Script of a text: kana → Japanese, hangul → Korean; han alone → Chinese
+ * only with simplified-only characters, else Japanese (a title such as
+ * "第007話" has no kana; manga are the common case).
+ */
+function ocrLangOfText(s) {
+  s = String(s || '');
+  if (KANA_RE.test(s)) return 'ja';
+  if (HANGUL_RE.test(s)) return 'ko';
+  if (!HAN_RE.test(s)) return null;
+  return SIMPLIFIED_RE.test(s) ? 'zh' : 'ja';
+}
+
+/**
+ * The document's language when it is Japanese, Chinese or Korean: the
+ * LanguageISO of ComicInfo.xml or the PDF's Language, else the script of the
+ * title or of the file name. Scans have no text to look at.
+ */
+async function detectDocLanguage(name, doc) {
+  let tag = null, title = null;
+  if (doc.isImageDocument) {
+    tag = doc.info?.language;
+    title = doc.info?.title;
+  } else {
+    try {
+      const meta = await doc.getMetadata();
+      tag = meta?.info?.Language;
+      title = meta?.info?.Title;
+    } catch { /* no metadata */ }
+  }
+  if (tag) return ocrLangOfTag(tag);
+  return ocrLangOfText(title) || ocrLangOfText(name);
+}
+
+/** OCR model language: the user's choice, or the document's language. */
+function ocrLang() {
+  const v = el.selectOcrLang.value;
+  return v === 'auto' ? (state.docLangHint || 'latin') : v;
+}
+
+function refreshOcrLang() {
+  el.ocrLangVal.textContent = { ja: 'giapponese', zh: 'cinese', ko: 'coreano' }[ocrLang()] || 'latino';
 }
 
 /** Ask for the model download when the models are missing. Resolves to true when they are installed. */
@@ -758,7 +857,7 @@ async function ensureOcrModels(pages) {
   const invoke = window.__TAURI__.core.invoke;
   let status;
   try {
-    status = await invoke('ocr_models_status');
+    status = await invoke('ocr_models_status', { lang: ocrLang() });
   } catch (err) {
     setStatus('OCR non disponibile: ' + err, 'warn');
     return false;
@@ -766,7 +865,7 @@ async function ensureOcrModels(pages) {
   if (status.installed) return true;
   if (state.ocrDeclined) return false;
 
-  el.ocrModelsWhy.textContent = `${pages} ${pages === 1 ? 'pagina non ha' : 'pagine non hanno'} testo selezionabile e ${pages === 1 ? 'richiede' : 'richiedono'} l'OCR.`;
+  el.ocrModelsWhy.textContent = `${pages} ${pages === 1 ? 'pagina non ha' : 'pagine non hanno'} testo selezionabile e ${pages === 1 ? 'richiede' : 'richiedono'} l'OCR · modello: ${status.label}.`;
   el.ocrModelsFiles.innerHTML = '';
   for (const f of status.files.filter(f => !f.present)) {
     const li = document.createElement('li');
@@ -792,7 +891,7 @@ async function ensureOcrModels(pages) {
       const { file, total, done } = e.payload;
       paintProgress('Download modelli OCR', `${file} · ${formatBytes(done)} / ${formatBytes(total)}`, total ? done / total : 0, '');
     });
-    await invoke('ocr_download_models');
+    await invoke('ocr_download_models', { lang: ocrLang() });
     setStatus('Modelli OCR installati.', 'ok');
     return true;
   } catch (err) {
@@ -1722,7 +1821,7 @@ function refreshTranslationLayer() {
   const show = el.chkShowTranslation.checked;
   el.translationLayer.style.display = show ? 'block' : 'none';
   if (!show) return;
-  const r = renderTranslationLayer(el.translationLayer, state.doc, state.pieces, state.pageNum, state.zoomScale, state.selectedParaId);
+  const r = renderTranslationLayer(el.translationLayer, state.doc, state.pieces, state.pageNum, state.zoomScale, state.selectedParaId, el.pdfCanvas);
   if (state.translations.size === 0) {
     setStatus('Nessuna traduzione: usa "Pseudo" o "Importa".', 'warn');
   } else if (r.rendered) {

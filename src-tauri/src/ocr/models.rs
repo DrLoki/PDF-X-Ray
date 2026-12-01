@@ -28,7 +28,8 @@ pub struct ModelFile {
 pub struct ModelSet {
     /// Engine id, also the folder name and the `engine` of OCR snapshots.
     pub id: &'static str,
-    /// Language code used by the UI and the IPC (`latin`, `ja`).
+    /// Language code used by the UI and the IPC (`latin`, `ja`, `ko`;
+    /// `zh` is an alias of `ja`, see [`set_for_lang`]).
     pub lang: &'static str,
     /// Shown in the download confirmation.
     pub label: &'static str,
@@ -85,12 +86,13 @@ pub const LATIN: ModelSet = ModelSet {
     ],
 };
 
-/// Japanese (kana, kanji, vertical text), with Chinese and English: the
-/// PP-OCRv5 main recognition model, 18 383 characters.
+/// Japanese (kana, kanji, vertical text), Chinese (simplified and
+/// traditional) and English: the PP-OCRv5 main recognition model, 18 383
+/// characters.
 pub const JAPANESE: ModelSet = ModelSet {
     id: "paddleocr-v5-cjk",
     lang: "ja",
-    label: "giapponese (anche cinese e inglese)",
+    label: "giapponese e cinese (anche inglese)",
     files: [
         DET,
         ModelFile {
@@ -116,10 +118,44 @@ pub const JAPANESE: ModelSet = ModelSet {
     ],
 };
 
-pub const SETS: [&ModelSet; 2] = [&LATIN, &JAPANESE];
+/// Korean (hangul, with English): the PP-OCRv5 Korean recognition model.
+pub const KOREAN: ModelSet = ModelSet {
+    id: "paddleocr-v5-korean",
+    lang: "ko",
+    label: "coreano (anche inglese)",
+    files: [
+        DET,
+        ModelFile {
+            name: "korean_PP-OCRv5_mobile_rec.onnx",
+            sha256: "92f0b7785e64fc9090106a241cf4c1eb97472824558272751b88a2a4476d3a08",
+            size: 13_418_787,
+            urls: &[
+                const_format_url!("korean_PP-OCRv5_mobile_rec.onnx"),
+                "https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx",
+            ],
+            role: "riconoscimento (coreano, inglese)",
+        },
+        ModelFile {
+            name: "korean_PP-OCRv5_mobile_rec.yml",
+            sha256: "f757fa1c40e99edcf27e9cce879b93eb2a51fa46f5ef39095689b8c37dd75998",
+            size: 96_039,
+            urls: &[
+                const_format_url!("korean_PP-OCRv5_mobile_rec.yml"),
+                "https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml",
+            ],
+            role: "dizionario dei caratteri",
+        },
+    ],
+};
 
-/// The set for a UI language code (Latin for anything unknown).
+pub const SETS: [&ModelSet; 3] = [&LATIN, &JAPANESE, &KOREAN];
+
+/// The set for a UI language code (Latin for anything unknown). Chinese
+/// (`zh`, `zh-CN`, `zh-TW`…) uses the Japanese set: the same model reads both.
 pub fn set_for_lang(lang: &str) -> &'static ModelSet {
+    if lang == "zh" || lang.starts_with("zh-") {
+        return &JAPANESE;
+    }
     SETS.iter().copied().find(|s| s.lang == lang).unwrap_or(&LATIN)
 }
 
@@ -348,10 +384,14 @@ mod tests {
     #[test]
     fn sets_by_language_and_engine() {
         assert_eq!(set_for_lang("ja").id, "paddleocr-v5-cjk");
+        assert_eq!(set_for_lang("zh").id, "paddleocr-v5-cjk");
+        assert_eq!(set_for_lang("zh-CN").id, "paddleocr-v5-cjk");
+        assert_eq!(set_for_lang("ko").id, "paddleocr-v5-korean");
         assert_eq!(set_for_lang("xx").id, "paddleocr-v5-latin");
         assert_eq!(set_for_engine("paddleocr-v5-cjk").map(|s| s.lang), Some("ja"));
         // file names are unique within a set, the detection model is shared
         assert_eq!(LATIN.files[0].sha256, JAPANESE.files[0].sha256);
         assert_ne!(LATIN.files[1].name, JAPANESE.files[1].name);
+        assert_eq!(KOREAN.files[0].sha256, DET.sha256);
     }
 }

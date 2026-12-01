@@ -248,7 +248,9 @@ the same thread when:
   or (upper-case start) the first has ≥ 2 rows, a full last line, the second is
   not indented and the weights match;
 * structure-tagged units are only stitched across pages (inside a page the
-  structure tree already decided).
+  structure tree already decided);
+* a lone short line in capitals (one row, not full width) is a title and is
+  never continued (OCR pages have no font to tell a heading from the body).
 
 Each `Join` records its kind (`column`, `page`, `box`), whether something was
 interrupted, and whether a hyphenated word was rebuilt.
@@ -291,8 +293,14 @@ lines centred on the original text, each as wide as the shape at its height
 every word; the font shrinks by 7 % steps down to 45 % of the lettering.
 Balloons are centred, narration boxes left-aligned; the ink is dark or light
 against the fill. A translation that does not fit even at 45 %, free text and
-sound effects fall back to the rectangle of the segment. In the app the
-balloons go through the same X-ray filter as the page, to blend with it.
+sound effects fall back to the rectangle of the segment, painted with the
+balloon's fill or else with the page's own background behind the text
+(`pageBackground`: the most frequent colour of the lighter half of the
+pixels of the rendered page). In the app balloons and these rectangles go
+through the same X-ray filter as the page, to blend with it. Every comic role
+(`balloon`, `narration`, `comic-text`, `sfx`) is drawn in the comic face
+(Comic Sans MS) and weight, the rectangle fallback included, so a page uses
+one typeface at different sizes.
 
 ## OCR (`ocr/`, `src/ocr.js`)
 
@@ -314,13 +322,32 @@ tutte le pagine*) and per page.
 
 **Scheduling** (`src/main.js`). The current page is recognised first and the
 document is analysed right away; the other pages go through a background
-queue, one at a time: the page being read, the following pages, then the
-preceding ones. The queue is re-read after every page, so moving to a page
+queue (two pages at a time on machines with ≥ 8 logical cores, one
+otherwise; a page in flight is never taken twice): the page being read, the
+following pages, then the preceding ones. The queue is re-read after every page, so moving to a page
 not recognised yet makes it the next one, and a change of mode adds or
 removes pages. The analysis (milliseconds per page) is re-run when a page
 near the one being read is done, at least every 20 s, and once more at the
 end; the latest result wins. Until then a paragraph running into a page not
 recognised yet stays split. A page whose OCR fails is not retried.
+
+**Skew** (`ocr/deskew.rs`). The detector boxes text with axis-aligned
+rectangles, so on a scan turned by half a degree a long line drifts into the
+next one and its box holds pieces of two lines. Before the OCR the angle
+(−4°…4°, 0.2° then 0.02° steps, on a ~1000 px copy) that makes the row
+profile of the dark pixels sharpest is measured; when it beats the page as
+it is by ≥ 2 % and is ≥ 0.1°, the page is turned back, recognised, and each
+box is mapped back by its centre (same size, so a long line does not look
+set in a bigger font). Comics and drawings have no dominant direction and
+are left alone. `PDFXRAY_NO_DESKEW` turns it off. Raising the contrast of
+black-and-white scans (scanner shadows) was tried and gained little: the
+lines lost were the skewed ones.
+
+**Parallelism.** The recognition batches of a page run in parallel (rayon),
+as do the comic background smoothing and the joined-balloon splitting; the
+models (rten) already use several cores. A page at 300 DPI takes ~1.9 s in a
+release build (detection + recognition + comics); `tauri dev` compiles the
+app with little optimisation and is several times slower.
 
 **Rasterisation** (`src/ocr.js`). pdf.js 6 decodes CCITT fax and JBIG2 images
 (black-and-white scans) and JPEG 2000 with WebAssembly modules loaded through
@@ -364,7 +391,59 @@ downloads them only after confirmation (`ocr_download_models`, progress
 events). Mirrors: the project's GitHub release `models-v1`, then the official
 PaddlePaddle repositories on Hugging Face. Every file is checked against its
 SHA-256 before it is renamed into place. Recognition never uses the network.
-`$PDFXRAY_MODEL_DIR` overrides the folder (development, tests).
+`$PDFXRAY_MODEL_DIR` overrides the folder (development, tests; a
+`<set id>` subfolder is used when present).
+
+**Languages** (model sets, one folder each, detection shared):
+
+| UI choice | set (`engine`) | recognition model |
+|---|---|---|
+| Latin alphabet | `paddleocr-v5-latin` | `latin_PP-OCRv5_mobile_rec` (836 characters) |
+| Japanese, Chinese (simplified and traditional) | `paddleocr-v5-cjk` | `PP-OCRv5_mobile_rec` (18 383 characters, English too) |
+| Korean | `paddleocr-v5-korean` | `korean_PP-OCRv5_mobile_rec` (English too) |
+
+"Lingua OCR" in the engine panel picks the set (`x-lang` header of
+`ocr_page`, `lang` of `ocr_models_status` / `ocr_download_models`; `zh` is an
+alias of `ja`). *Automatica* reads the language from ComicInfo.xml
+`LanguageISO` or the PDF `Language`, otherwise from the script of the title
+or the file name (kana → Japanese, hangul → Korean, only han → Chinese),
+Latin when nothing says otherwise. Japanese also sets the comic reading
+direction to right-to-left; changing language re-runs the OCR of the pages
+read with another set. *Automatica* treats a title of han characters only
+(e.g. `第007話`) as Japanese unless it holds simplified-only characters
+(话, 说, 这…): the model is the same, only the reading direction changes.
+
+With the CJK set:
+
+- *Furigana* is removed: the thin ink band right of a column (above a
+  line) is blanked in the crop, and ruby detected as a line of its own (a
+  thin column overlapping the right edge of a thicker one) is dropped.
+- A *squarish box* (not tall enough to be a column) read whole with
+  confidence < 0.8 is read again split at its empty columns (as vertical
+  columns) and at its empty rows (as lines), and the reading with the best
+  mean confidence (≥ 0.8) wins (`read_split`): the detector boxes a 2×2
+  caption (最后 / 做了) as one square. In the ink profiles, steps with
+  ≤ 12 % of the peak ink (speed lines, screentone) or inked across ≥ 85 %
+  (a frame) are empty, and spans much narrower than the widest are dropped.
+- *Vertical columns* are also read as **upright cells**
+  (`paddle::upright_cells`): the column's main band is cut into glyph cells
+  at its empty rows (pieces of one glyph merged up to ~1 glyph height, rows
+  dark across the whole crop skipped as panel borders), and the cells are
+  pasted side by side, upright, into a horizontal line. The model reads
+  horizontal Japanese much better than a column turned on its side: small
+  kana (っ ゃ ょ), dense kanji and the last glyphs of a column were lost in
+  the rotated reading. Vertical-only forms are turned to their horizontal
+  form (﹁﹂ → 「」, ︙ → …, a straight stroke ー / ―); a turned stroke read
+  as 一 becomes ー after kana and ― elsewhere. This reading wins unless it is
+  more than 0.15 less confident than the rotated one.
+- CJK text is joined without spaces (`text::join_words`); hangul keeps its
+  spaces. In comics one kanji / kana / hangul counts as two letters
+  (`text::text_weight`), so a balloon holding just "死…!?" is kept.
+- *Merged balloons*: inside a container the text runs are first split into
+  groups that touch (`comic::layout::text_groups`), and lines are built per
+  group; `lines::group_rows` does the same for rotated lines, so two
+  balloons one above the other read block after block instead of a column
+  of each being glued into one line.
 
 **Measuring the OCR**. OCR snapshots store the exact image given to the
 engine and a reference transcription; `cli_analyze --eval-ocr` re-runs the
@@ -404,26 +483,55 @@ stitched.
 halftone dots do not stop a fill):
 
 1. OCR lines are grouped into text blocks (stacked, small leading, similar
-   height);
+   height); boxes overlapping by ≥ 50 % of the smaller one with letters
+   within 1.7× are one block too (slanted lettering, whose boxes overlap);
 2. for each line, the background behind its letters (most frequent colour of
    the lighter half of the line box) is flood-filled from the line; the
    fill may cross the boxes of the block's lines on the same background
    (tight leading leaves no path between lines);
 3. the fill *leaks* when it reaches the page edge, covers ≥ 60 % of its panel
-   (the panel background), or is more than 4× the padded text box (a
+   (the panel background: unless it fills ≥ 75 % of a panel where the padded
+   text box takes ≥ 20 %, a light caption box on a dark page found as a
+   panel of its own), or is more than 4× the padded text box (a
    spotlight, a wall): the line is free text. Otherwise it is a container —
    a **narration** box when the region fills ≥ 88 % of its box, a **balloon**
    otherwise;
 4. lines whose fills cover the same region, or touch within one block on the
    same background, or lie inside another container (bold words whose
-   background reads as ink) are one container;
-5. free text is grouped into blocks; blocks with letters ≥ 1.9× the dialogue
+   background reads as ink), or belong to one block and nest in each other
+   without touching (lettering with a light halo: one column's fill follows
+   its halo, the other's reaches the box around them), or belong to one
+   block and overlap on the same background while neither is more than
+   1.5× the text box (columns each with its own halo) are one container.
+   Two containers of different blocks sharing their area whose letters
+   differ by more than 1.7× (`LETTER_RATIO`; letter size = line thickness,
+   at most 1.6× the length per character, so two lines boxed as one do not
+   count as big) are a balloon and lettering on the artwork around it (a
+   title whose halo reaches the balloon): the bigger lettering becomes free
+   text, provided the smaller letters are dialogue (≥ 75 % of the page's
+   median letter size, ≥ 3 CJK characters or 6 letters), not furigana;
+5. **joined balloons** (two balloons drawn so that their insides meet,
+   common in manga) are split at the neck: in the container (letters
+   filled) each line climbs the distance to the outline up to a peak; two
+   peaks are one balloon when a path between them stays above 75 % of the
+   lower peak (`NECK_RATIO`). A single balloon, even an irregular one, keeps
+   a ridge near its peak between any two lines (~1.0), joined balloons
+   narrow to ~0.55–0.6. The core of each balloon (above its neck level)
+   then grows over the inside, so the cut falls at the neck. A part
+   without text behind such a neck (the fill leaking through a gap in the
+   outline into the white of a figure) is dropped from the container when
+   its peak is ≥ 25 % of the text's lowest peak (`FOREIGN_MIN`; smaller
+   bulges, such as a tail, stay). A container no bigger than its text plus
+   half a line on each side (a halo hugging the letters) is neither split
+   nor trimmed;
+6. free text is grouped into blocks; blocks with letters ≥ 1.9× the dialogue
    are **sfx**, the others **comic-text**; text with fewer than two letters
    or digits is dropped (artwork read as text).
 
 **Comic page or not** (automatic mode): balloons hold at least half of the
 lines (≥ 2 balloons), or ≥ 2 panels covering 40 % of the page with at least one
-balloon. A prose page has no panels (the white leading cuts its lines apart)
+balloon, or ≥ 2 such panels with ≥ 2 containers holding ≥ 75 % of the
+lines (a page told by captions only). A prose page has no panels (the white leading cuts its lines apart)
 and its fills leak into the margins.
 
 **Reading order** (`comic/order.rs`, in the pipeline, so *Lettura fumetti*
@@ -437,7 +545,8 @@ starts above its middle ("top-left first").
 balloons / narration boxes (`balloon` / `narration`, bordered) → leaf; free
 text and sound effects are leaves of the panel. Leaf roles: `balloon`,
 `narration`, `comic-text`, `sfx` (all translatable). Text runs are split by
-container before lines are built, so balloons side by side never share a
+container before lines are built (a run belongs to the container that covers
+most of it, the smallest when two cover it alike), so balloons side by side never share a
 line. The segments of a comic page carry their container (with the shape of
 balloons and narration boxes, see [Translation overlay](#8-translation-overlay-reflowrs-srctranslatejs)).
 
@@ -508,16 +617,18 @@ cargo test --manifest-path src-tauri/Cargo.toml   # or: npm test
   as text blocks.
 * Text drawn as vector outlines (no text layer, no image) is not detected as
   needing OCR: force OCR on those pages from the interface.
-* OCR: Latin script only; no reading of text on curved baselines; a large
+* OCR: Latin script, Japanese, Chinese and Korean only (no Cyrillic, Greek,
+  Arabic…); no reading of text on curved baselines; a large
   drop cap is often not detected (the first letter of the paragraph is lost);
   font weight and style are not recognised (OCR runs are never bold/italic).
-* OCR takes a few seconds per page (single worker, CPU): a long scanned book
+* OCR takes a few seconds per page (CPU, at most two pages at a time): a long scanned book
   is readable from the start, but complete only after several minutes; the
   results are not kept between sessions.
 * Comics: diagonal gutters and overlapping panels are not separated (one
   panel); balloons with open outlines or touching artwork of the same colour
   become free text; light text on dark boxes is not handled; the reading
-  direction is a document setting (no automatic RTL detection); titles drawn
+  direction is a document setting (set to right-to-left automatically only
+  when the document is detected as Japanese); titles drawn
   as lettering are read as sound effects or balloons (and their artwork is
   painted over by the translation overlay); the translation font is a system
   comic face (Comic Sans MS), not the original lettering.

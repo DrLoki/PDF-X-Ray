@@ -639,7 +639,8 @@ body, html {
 
 /* "Raggi X" off: the page as it is */
 .no-xray #pdf-canvas,
-.no-xray .tr-balloon { filter: none; }
+.no-xray .tr-balloon,
+.no-xray .tr-seg.on-page { filter: none; }
 
 .compact-select {
   width: auto;
@@ -1146,6 +1147,11 @@ input[type=range]::-webkit-slider-thumb:hover {
   hyphens: auto;
   overflow-wrap: break-word;
   box-shadow: 0 0 0 1px rgba(0, 240, 255, 0.12);
+}
+/* on the page's own background colour: same X-ray filter as #pdf-canvas */
+.tr-seg.on-page {
+  box-shadow: none;
+  filter: invert(0.92) hue-rotate(185deg) saturate(1.8) contrast(1.25) brightness(0.9);
 }
 .tr-seg.selected { box-shadow: 0 0 0 2px rgba(244, 114, 182, 0.9); }
 .tr-seg.overflow { box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.9); }

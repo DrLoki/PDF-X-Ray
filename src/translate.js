@@ -54,6 +54,7 @@ const COMIC_WEIGHT = 600;
 const BALLOON_LINE_HEIGHT = 1.12; // lettering is tightly leaded
 const BALLOON_PAD = 0.12;         // inner margin, in ems
 const MIN_SCALE = 0.45;           // smallest font, relative to the original lettering
+const COMIC_ROLES = new Set(['balloon', 'narration', 'comic-text', 'sfx']);
 
 let measureCtx = null;
 function measure(text, fs, font) {
@@ -186,10 +187,54 @@ function renderBalloon(layer, seg, text, zoom, paraId, selected, title) {
 }
 
 /**
+ * Background colour behind the text in `box` (page points) on the rendered
+ * page `canvas`: the most frequent colour (quantised, then averaged) among
+ * the lighter half of the pixels, so the letters are left out. Light text
+ * on a dark box is not handled. Null without a readable canvas.
+ */
+export function pageBackground(canvas, box, zoom) {
+  if (!canvas || !canvas.width) return null;
+  try {
+    const k = (canvas.width / (parseFloat(canvas.style.width) || canvas.width)) * zoom;
+    const x0 = Math.max(0, Math.floor(box.x * k)), y0 = Math.max(0, Math.floor(box.y * k));
+    const x1 = Math.min(canvas.width, Math.ceil((box.x + box.w) * k)), y1 = Math.min(canvas.height, Math.ceil((box.y + box.h) * k));
+    if (x1 - x0 < 2 || y1 - y0 < 2) return null;
+    const data = canvas.getContext('2d', { willReadFrequently: true }).getImageData(x0, y0, x1 - x0, y1 - y0).data;
+    // at most ~40k samples
+    const step = Math.max(1, Math.floor(Math.sqrt(((x1 - x0) * (y1 - y0)) / 40000)));
+    const px = [];
+    for (let y = 0; y < y1 - y0; y += step) {
+      for (let x = 0; x < x1 - x0; x += step) {
+        const i = (y * (x1 - x0) + x) * 4;
+        px.push([data[i], data[i + 1], data[i + 2]]);
+      }
+    }
+    const lum = c => 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+    px.sort((a, b) => lum(b) - lum(a));
+    const light = px.slice(0, Math.max(1, Math.ceil(px.length / 2)));
+    const bins = new Map();
+    for (const c of light) {
+      const key = c.map(v => v >> 4).join(',');
+      const e = bins.get(key) || { n: 0, sum: [0, 0, 0] };
+      e.n++;
+      c.forEach((v, j) => { e.sum[j] += v; });
+      bins.set(key, e);
+    }
+    let best = null;
+    for (const e of bins.values()) if (!best || e.n > best.n) best = e;
+    return '#' + best.sum.map(v => Math.round(v / best.n).toString(16).padStart(2, '0')).join('');
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Render the translated pieces that fall on `pageNum` into `layer`.
  * `pieces` maps paragraph id → array of strings (one per segment).
+ * `canvas` (the rendered page) gives the background of the boxes that are
+ * not drawn inside a balloon shape.
  */
-export function renderTranslationLayer(layer, doc, pieces, pageNum, zoom, selectedParaId) {
+export function renderTranslationLayer(layer, doc, pieces, pageNum, zoom, selectedParaId, canvas = null) {
   layer.innerHTML = '';
   if (!doc || !pieces || pieces.size === 0) return { rendered: 0, shrunk: 0, overflow: 0 };
   let rendered = 0, shrunk = 0, overflow = 0;
@@ -214,6 +259,14 @@ export function renderTranslationLayer(layer, doc, pieces, pageNum, zoom, select
       const el = document.createElement('div');
       el.className = 'tr-seg';
       if (p.id === selectedParaId) el.classList.add('selected');
+      // on the page's own background (a balloon whose shape cannot hold the
+      // text keeps its colour), through the same X-ray filter as the page
+      const bg = seg.balloon?.fill || pageBackground(canvas, seg.bounds, zoom);
+      if (bg) {
+        el.classList.add('on-page');
+        el.style.background = bg;
+        el.style.color = inkFor(bg);
+      }
       el.dataset.paraId = p.id;
       el.title = title;
       const pad = 1;
@@ -221,8 +274,10 @@ export function renderTranslationLayer(layer, doc, pieces, pageNum, zoom, select
       el.style.top = (b.y - pad) * zoom + 'px';
       el.style.width = (b.w + 2 * pad) * zoom + 'px';
       el.style.height = (b.h + 2 * pad) * zoom + 'px';
-      el.style.fontFamily = genericFamily(seg.fontName);
-      el.style.fontWeight = seg.bold ? '700' : '400';
+      // comic pages: the comic face everywhere, as in the balloons
+      const comic = !!seg.balloon || COMIC_ROLES.has(p.role);
+      el.style.fontFamily = comic ? COMIC_FONT : genericFamily(seg.fontName);
+      el.style.fontWeight = comic ? String(COMIC_WEIGHT) : seg.bold ? '700' : '400';
       el.style.fontStyle = seg.italic ? 'italic' : 'normal';
       el.style.textAlign = seg.alignment === 'justify' ? 'justify' : seg.alignment;
       // keep the original leading when we can measure it
