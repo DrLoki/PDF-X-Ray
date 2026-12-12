@@ -38,9 +38,10 @@ An advanced desktop application built on **Tauri v2** and **Vanilla Web Technolo
    - Each logical paragraph is a translation unit (export: *Unità di traduzione · JSON*; import the same file with the `translation` fields filled, or `{ "par12": "…" }`).
    - **Traduci** translates with Google Translate in the free mode of GianoReader (same endpoint, limits and batching; the paragraph text is sent to Google, the request runs in the Rust backend): first the current page, then every page you open. Pick the target language next to the button. Translations are kept by paragraph text, so they survive the re-analyses of the background OCR.
    - The translated text is re-distributed over the original pieces of the paragraph (proportional to their length, cut at sentence/word boundaries) and fitted into each box. **Pseudo** generates a +30 % pseudo-translation to test the layout without a translation engine.
+   - The font of the translation follows the original (serif / sans / mono, a comic face on comics), or the one picked next to the language: a narrow face such as **Arial Narrow** fits longer translations without shrinking them; *Altro carattere…* takes the name of any installed font (fonts that are not installed are marked and replaced by a fallback). The choice is remembered and saved in the snapshots. Contents entries keep the page number at the right edge, the dots filling the space in between.
 
 7. **OCR for scanned pages**:
-   - Pages without a text layer (scans, image-only pages) are detected automatically and recognised with **PaddleOCR PP-OCRv5** running in Rust on `rten`, entirely offline. The recognised lines feed the same layout pipeline as a text layer.
+   - Pages without a text layer (scans, image-only pages) are detected automatically and recognised with **PaddleOCR PP-OCRv5** running in Rust on `rten`, entirely offline. The recognised lines feed the same layout pipeline as a text layer. Scans that already carry a Tesseract text layer (often poor) are detected too: the app asks whether to recognise them again with PaddleOCR or keep the layer.
    - **Lingua OCR**: Latin script (accents included), Japanese (vertical columns, furigana removed), Chinese (simplified and traditional) or Korean. *Automatica* takes it from ComicInfo.xml, the PDF metadata or the script of the title / file name; Japanese also sets right-to-left reading. Each language downloads its model once, after confirmation.
    - Override per document or per page (*Automatico* / *Strato di testo* / *OCR*); uncertain words are highlighted in the **Words** overlay. The current page is recognised first and can be read at once; the rest of the document is recognised in the background, following the page you are reading.
    - The models (12 MB) are downloaded once, on first use and only after confirmation, then verified by SHA-256.
@@ -52,7 +53,7 @@ An advanced desktop application built on **Tauri v2** and **Vanilla Web Technolo
    - Hovering/clicking a block on the canvas highlights it in the layout DOM tree and vice versa; the inspector shows role, reading order, font, alignment, the block text and the logical paragraphs it belongs to (full stitched text and translation).
 
 9. **Snapshots for heuristic tuning**:
-   - **📸 Snapshot** saves the page data, the settings, the results with the current and with the automatic thresholds (including per-node diagnostics: thresholds, largest gaps, decisions), your verdict, a note and a PNG of the view to `Documents/PDF-X-Ray/snapshots`.
+   - **📸 Snapshot** saves the page data, the settings, the results with the current and with the automatic thresholds (including per-node diagnostics: thresholds, largest gaps, decisions), the translation of the page, a note and two PNGs (the view with the blocks, and the page with the translation over it) to `Documents/PDF-X-Ray/snapshots`.
    - `cli_analyze --eval <folder>` scores the automatic settings against the validated segmentations, so heuristic changes can be measured across all annotated pages.
 
 10. **Export**:

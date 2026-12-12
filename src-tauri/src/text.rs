@@ -323,9 +323,54 @@ pub fn font_is_italic(name: &str) -> bool {
     }
 }
 
+/// Dots of a leader: an ellipsis, even spaced (". . . ."), has fewer.
+const LEADER_DOTS: usize = 6;
+
+/// A dot leader (". . . . . . 47", "....12, 31", or ending the text when the
+/// number is a line of its own) near the end of the text: an entry of a
+/// contents page or an index.
+pub fn has_leader(text: &str) -> bool {
+    let chars: Vec<char> = text.trim_end().chars().collect();
+    let (mut dots, mut spaces) = (0, 0);
+    for (k, &c) in chars.iter().enumerate() {
+        match c {
+            '.' => {
+                dots += 1;
+                spaces = 0;
+            }
+            ' ' if dots > 0 && spaces == 0 => spaces = 1,
+            _ => {
+                if dots >= LEADER_DOTS && chars.len() - k <= 30 {
+                    return true;
+                }
+                (dots, spaces) = (0, 0);
+            }
+        }
+    }
+    // the page number set apart, as a line of its own
+    dots >= LEADER_DOTS
+}
+
+/// Text in capitals: at least three letters, none lower-case.
+pub fn is_caps_line(text: &str) -> bool {
+    let letters: Vec<char> = text.chars().filter(|c| c.is_alphabetic()).collect();
+    letters.len() >= 3 && letters.iter().all(|c| !c.is_lowercase()) && letters.iter().any(|c| c.is_uppercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dot_leaders() {
+        assert!(has_leader("Introduction . . . . . . . . . . . . .v"));
+        assert!(has_leader("Catholic ..........6, 9, 15, 19, 24"));
+        assert!(has_leader("Clare Melford . . . . . . . . . . ."));
+        // an ellipsis, even spaced, is not a leader
+        assert!(!has_leader("twenty yards . . . ."));
+        assert!(!has_leader("into its eyes . . . . Then it turned"));
+        assert!(!has_leader("Wait.... what?"));
+    }
 
     #[test]
     fn joins_fragments_by_gap() {

@@ -294,7 +294,7 @@ pub struct CutDiag {
     /// Internal gaps at or above the threshold.
     pub x_gaps: Vec<Gap>,
     pub y_gaps: Vec<Gap>,
-    /// How the column cut was found: `gaps`, `per-row`, `per-row-isolate`, `per-row-centre`, `none`.
+    /// How the column cut was found: `gaps`, `per-row`, `per-row-isolate`, `per-row-centre`, `per-row-side`, `none`.
     pub x_plan: String,
     /// Plans tried in order and their outcome, e.g. `Y gaps: 1 group after merge`.
     pub tried: Vec<String>,

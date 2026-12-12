@@ -166,6 +166,20 @@ isolated but that takes more than 2 × votes + 2 cuts, the "column" is a local
 feature (OCR drop-cap debris, a short indented run) and isolating would
 shatter running text into single lines: no split either.
 
+The most voted split is not always the page's: the inner gaps of a table
+standing above a two-column passage can outvote the gutter, and isolating
+the lines crossing them would cut the column of running text beside them
+between two of its lines (a sentence running on into a lower-case line).
+When that happens and those lines outnumber the votes by more than a
+quarter, the next voted split is tried. If it holds with only a few more
+crossing lines than votes (the table's first column hanging over the
+gutter), it cuts anyway (`per-row-side`): a crossing line, or one reaching
+into the gutter, goes to the side its row points to — with neighbours on
+one side only it begins (or ends) the row and goes to the other side; with
+neighbours on both sides it opens a column of its own when a gutter-wide
+gap parts it from its left neighbours. Otherwise the first split is used as
+before.
+
 **Rotated lines** are kept out of the body cuts and subdivided on their own,
 per direction; their blocks get the `figure-text` role (also when a Tagged
 PDF marks them as artifacts).
@@ -182,11 +196,15 @@ Per block, in this order:
 5. **Margins**: page-number patterns (`12`, `xii`, `Page 3`, `3 / 120`,
    `Pag. 7 di 30`) in the outer 12 % → `page-number`; ≤ 2 rows in the outer
    7 % → `header` / `footer`.
-6. **Captions**: caption prefix (`Fig.`, `Figure`, `Tabella`, `Abb.`, `Source:`…)
-   and/or adjacency to an image, with smaller or italic type.
-7. **Footnotes**: lower part of the page, type ≤ 90 % of the body size,
+6. **Contents / index**: a block with a dot leader (see Units) is `body`,
+   whatever its size or place (a contents page set small under a picture
+   is neither caption nor footnotes).
+7. **Captions**: caption prefix (`Fig.`, `Figure`, `Tabella`, `Abb.`, `Source:`…)
+   and/or adjacency to an image, with smaller or italic type; a single line
+   in capitals next to an image is a title, not a caption.
+8. **Footnotes**: lower part of the page, type ≤ 90 % of the body size,
    starting with a marker (digit, `*`, `†`, superscript).
-8. Otherwise `body` (later split into `heading` / `body` per paragraph).
+9. Otherwise `body` (later split into `heading` / `body` per paragraph).
 
 **Running heads across pages**: blocks in the outer 12 % bands with ≤ 2 rows
 whose *repetition key* (lower-case, digits → `#`, roman folios folded) recurs
@@ -199,7 +217,10 @@ horizontal gap between a figure and its caption can make the right column be
 read before the left one. The order is therefore recomputed as a
 **topological sort of Breuel's relations**:
 
-1. `a` before `b` if they overlap horizontally and `a` is above `b`;
+1. `a` before `b` if they overlap horizontally and `a` is above `b` — a
+   block under a quarter of the height of `b` lying within its height is
+   beside it, not above (a table cell next to the narrow top of an
+   L-shaped column that widens below the table);
 2. `a` before `b` if `a` is entirely left of `b` and no block or figure
    lying vertically between them overlaps both.
 
@@ -212,12 +233,22 @@ footers and folios last.
 
 | Signal | Rule |
 |---|---|
-| size change | font size differs by > 15 % |
+| size change | font size differs by > 15 % (> 30 % when `p` does not end a sentence and `c` starts in lower case: OCR text layers size every line by its box) |
 | bullet | `c` starts with `•`, `–`, `1.`, `a)`… |
 | extra leading | line step > 1.4 × median leading |
 | short last line | justified: `p` ends ≥ 2 em before the right edge and ends a sentence or `c` starts upper-case; ragged: `p` ends ≥ 25 % short and ends a sentence |
 | indent / hanging indent | `c` indented (or outdented w.r.t. `p`) and `p` ends a sentence |
 | weight change | whole-row bold ↔ regular and `p` ends a sentence or is short |
+| grid row | `p` or `c` is a row of a grid (see below) |
+| label | `c` opens with up to three capitalised words and a colon (`Skills:`, `Damage Bonus:`) and `p` ends a sentence or is short |
+| entry with figures | ragged text: `p` ≥ 25 % short, `c` starts with a capital or a digit, both contain digits (`Kick 30%, damage 1D6`) |
+
+**Stat blocks.** A row of a block of running text with at least three cells
+≥ 1.5 em apart, next to another such row with two cells starting at the same
+places (the characteristics `STR 13  CON 14  SIZ 13 …`; word spaces of
+narrow justified lines do not line up from row to row), is a *grid row*: one
+item per cell. With the label and entry rules above, a stat block is
+translated entry by entry instead of as one paragraph.
 
 A unit of ≤ 3 rows in a larger size (≥ 1.15× body), or entirely bold and not
 ending with a full stop, is a `heading`. Bold *run-in* heads ("**Chapter 1.**
@@ -236,8 +267,11 @@ the translation keeps the grid:
   block of one or two rows (a row cut apart from its table by XY-Cut) is
   split into cells when they are ≥ 2 em apart in every row;
 - *contents page / index*: a row with a dot leader near its end
-  (`. . . . 47`, `....12, 31`) → one unit per row; a row in lower case
-  under a row without a leader continues it;
+  (≥ 6 dots, `. . . . . . 47`, `......12, 31`, or ending the row when the
+  number is a line of its own; an ellipsis, even spaced, has fewer) → one
+  unit per row; a row in lower case
+  under a row without a leader continues it. This also holds for a block of
+  one or two rows (the last entry cut apart with the folio under it);
 - *list of short entries* (a table column cut apart, labels): most rows
   end ≥ 25 % before the right edge and without punctuation, the median
   row < 60 % of the longest, and fewer than 30 % of the rows run on (≥ 3
@@ -291,12 +325,29 @@ shrinking the font (down to 45 %) until it fits; boxes that still overflow
 are outlined in amber. A one-line left-aligned segment (a table cell, an
 index entry) first grows to the right into the free space, up to the next
 box on its row or the right edge of the page's text (`roomRight`).
+A one-line contents entry (`entry ........ 12`, `leaderParts`) keeps its box,
+which already spans the row up to the page number: it is fitted with a short
+leader, then laid out as in print, the entry at the left, the number at the
+right edge and as many dots as fit in between (real characters, so the
+snapshot image draws them too).
+
+The font of the boxes follows the original (`genericFamily`: serif, sans or
+mono from the font name; the comic face on comic pages) unless the user picks
+one (`setTranslationFont`): presets such as Arial Narrow (`font-stretch:
+condensed`, with condensed fallbacks) or any installed font by name. A font
+is taken as installed when a sample text measures differently from the
+generic fallbacks (`fontInstalled`). The snapshot records the font in its
+`translation` section.
 
 Each segment also carries its reading direction (`rot`: 0, 90, 180 or 270,
 the prevailing direction of its lines). For rotated segments the alignment is
 measured in the reading frame (`fb`), where the lines run horizontally.
-GianoReader uses `rot` to lay out the translation box in the text direction
-and rotate it like the original.
+The translation overlay (and GianoReader) uses `rot` to lay out the
+translation box in the text direction (width and height swapped at 90°/270°,
+leading measured along x), centred on the original and turned with a CSS
+`rotate`: at 90° it reads top to bottom, at 270° bottom to top. Rotated boxes
+neither grow to the right nor get a dot leader. The snapshot image measures
+such a box upright and draws it turned about its centre.
 
 **Machine translation** (`translate.rs`, command `translate_free`). The free
 Google Translate endpoint, as in GianoReader's free mode: GET requests with
@@ -338,13 +389,21 @@ OCR; the recognised lines become ordinary `TextElement`s, so everything from
 
 ```
 extract.js ─► classify_pages ─► (scan) rasterise 300 DPI ─► ocr_page ─► TextElements ─► pipeline
+                               (ocr-layer) ask: Tesseract layer as is, or OCR as a scan
                                (text) text layer as is
 ```
 
 **Classification** (`ocr/classify.rs`). A page is a `scan` when its text layer
 has fewer than 40 visible characters and images cover at least half of it
 (union of the image boxes, sampled on a 48 × 48 grid, so image strips add
-up). Scans that already carry a text layer (an invisible OCR layer) keep it.
+up). A scan whose text layer (≥ 80 % of its visible characters) is in
+`GlyphLessFont`, the invisible font Tesseract writes its layer with
+(`ocrmypdf` and most scanning software), is an `ocr-layer` page. That layer
+is often poor (dot leaders read as letters, a font size per line taken from
+its box), so on opening the document in *Automatico* the UI asks once
+whether to recognise those pages again with PaddleOCR (they then go through
+the OCR like scans) or keep the layer. Other scans that carry a text layer
+keep it.
 The UI can override per document (*Automatico* / *Strato di testo* / *OCR su
 tutte le pagine*) and per page.
 
@@ -410,7 +469,21 @@ thickness (±20 %, weighted by characters) and every line gets its group's
 median thickness, centred on the line; the font size is thickness / 1.3
 (calibrated on the text layer of digital pages). A line is split into several
 runs where two words are farther apart than the line height, so a box that
-crosses a gutter does not glue two columns. Runs carry `source: "ocr"` and
+crosses a gutter does not glue two columns.
+
+*Contents pages* (`join_contents_rows`). The detector boxes the entry, the
+page number and some of the leader dots apart (`Timeline (box)` · `. .` ·
+`.14`), often with a wide gap, so the layout would set the numbers apart as
+a column of their own. On a page with ≥ 3 rows whose number keeps a piece
+of its leader (`.107`, `…. 22`, or entry, leader and number recognised as
+one line), each page number (digits, ranges, lists, small roman numerals)
+is joined to the nearest entry at its left on the same row, with a regular
+leader (`Timeline (box) .......... 14`) in place of what was recognised of
+it; leader fragments and specks in between are dropped. A number is not
+joined across another column (a running footer and the folio). Other pages
+are left alone.
+
+Runs carry `source: "ocr"` and
 `conf`; the **Words** overlay shows them in violet, orange below 0.8.
 
 **Models** (`ocr/models.rs`). Not in the installer: on first use the app
@@ -593,14 +666,16 @@ Automatic thresholds are heuristics; the way to improve them is to collect
 pages where manual settings do better and measure.
 
 1. In the app, find settings that segment a page correctly (manual sliders or
-   another strategy/priority), then press **📸 Snapshot** and give a verdict
-   and a note. The JSON (plus a PNG of the view) is written to
+   another strategy/priority), then press **📸 Snapshot** and describe the
+   problem in the note. The JSON (plus a PNG of the view and, when the page
+   is translated, a PNG with the translation over the page) is written to
    `Documents/PDF-X-Ray/snapshots`.
 2. The snapshot contains the page input (with ±1 neighbour pages), the
    options, the results of the stored settings, of automatic thresholds with
    the same strategy/priority and of the default automatic settings — each
    with the full tree and its **diagnostics** (`diag` on every node:
-   thresholds, largest gaps, plans tried, decision) — and the reference
+   thresholds, largest gaps, plans tried, decision) — and the translation.
+   Snapshots saved before version 2 also carry a verdict and a reference
    segmentation.
 3. `cli_analyze --eval <folder>` scores every snapshot (pairwise F1 over
    lines against the reference) so a heuristic change can be measured on all

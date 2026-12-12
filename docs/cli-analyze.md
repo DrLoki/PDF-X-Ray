@@ -82,8 +82,12 @@ must appear in exactly one paragraph segment.
 Snapshots are saved from the app with **📸 Snapshot** (default folder
 `Documents/PDF-X-Ray/snapshots`, or `$PDFXRAY_SNAPSHOT_DIR`). Each one holds the
 extracted input of the page and its neighbours, the settings in use, the
-user's verdict and — unless the verdict is "both wrong" — a **reference
-segmentation** (the validated leaf blocks).
+user's note, the translation of the page (when there is one) and two PNGs:
+the view with the blocks (`<stem>.png`) and the page with the translation
+drawn over it (`<stem>_tr.png`). Snapshots saved before version 2 also hold
+the user's verdict and, unless it was "both wrong", a **reference
+segmentation** (the validated leaf blocks): `--eval` scores only those;
+newer snapshots are judged from the note and the images.
 
 ```powershell
 src-tauri/target/debug/examples/cli_analyze --eval "$env:USERPROFILE/Documents/PDF-X-Ray/snapshots"

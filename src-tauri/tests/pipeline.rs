@@ -392,3 +392,58 @@ fn table_cells_and_contents_entries_are_translated_one_by_one() {
     assert!(!find(&r, "é").translatable);
     assert!(find(&r, "A as in FATHER").translatable);
 }
+
+#[test]
+fn stat_block_entries_are_translated_one_by_one() {
+    let fs = 8.0;
+    let lead = 10.5;
+    let mut items = vec![line("Sabotage was suspected when the dam collapsed, and a jury blamed him for it.", 60.0, 80.0, 300.0, fs)];
+    items.push(line("William Mulholland, Water Czar", 60.0, 80.0 + 2.0 * lead, 120.0, fs));
+    // the characteristics: a grid of cells far apart, aligned row to row
+    for (r, row) in [["STR 13", "CON 14", "SIZ 13", "INT 16", "POW 13"], ["DEX 10", "APP 12", "EDU 12", "SAN 55", "HP 13"]].iter().enumerate() {
+        for (k, cell) in row.iter().enumerate() {
+            items.push(line(cell, 60.0 + 55.0 * k as f32, 80.0 + (3 + r) as f32 * lead, 28.0, fs));
+        }
+    }
+    let rest: [(&str, f32, f32); 7] = [
+        ("Damage Bonus: +1D4", 60.0, 75.0),
+        ("Weapons: Fist/Punch 65%, damage 1D3+1D4", 60.0, 165.0),
+        ("Head Butt 30%, damage 1D4+1D4", 70.0, 120.0),
+        ("Kick 30%, damage 1D6+1D4", 70.0, 100.0),
+        (".38 Revolver 45%, damage 1D10", 70.0, 120.0),
+        ("Skills: Bargain 33%, Civil Engineering 79%, Climb 46%, Credit", 60.0, 300.0),
+        ("Rating 93%, Cthulhu Mythos 3%, Dodge 24%, Drive Auto 52%.", 70.0, 290.0),
+    ];
+    for (k, (t, x, w)) in rest.iter().enumerate() {
+        items.push(line(t, *x, 80.0 + (5 + k) as f32 * lead, *w, fs));
+    }
+    let r = analyze(&[page(1, items, vec![])]);
+    let texts: Vec<&str> = r.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    for t in [
+        "STR 13",
+        "HP 13",
+        "Damage Bonus: +1D4",
+        "Weapons: Fist/Punch 65%, damage 1D3+1D4",
+        "Head Butt 30%, damage 1D4+1D4",
+        "Kick 30%, damage 1D6+1D4",
+        ".38 Revolver 45%, damage 1D10",
+        "Skills: Bargain 33%, Civil Engineering 79%, Climb 46%, Credit Rating 93%, Cthulhu Mythos 3%, Dodge 24%, Drive Auto 52%.",
+    ] {
+        assert!(texts.contains(&t), "{t:?} not a paragraph: {texts:#?}");
+    }
+}
+
+#[test]
+fn a_sentence_runs_on_through_a_line_sized_apart() {
+    // OCR text layers size every line by its box: one line comes out smaller
+    let rows: [(&str, f32); 4] = [
+        ("Investigators needing to get in or out of downtown", 9.3),
+        ("may do well to hop on a trolley during the morning or", 9.3),
+        ("evening rush hours, it is slower overall, but travel", 8.0),
+        ("times are more dependable on the line.", 9.3),
+    ];
+    let items = rows.iter().enumerate().map(|(k, (t, fs))| line(t, 60.0, 100.0 + 12.4 * k as f32, if k == 3 { 150.0 } else { 218.0 }, *fs)).collect();
+    let r = analyze(&[page(1, items, vec![])]);
+    let texts: Vec<&str> = r.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(texts.len(), 1, "{texts:#?}");
+}

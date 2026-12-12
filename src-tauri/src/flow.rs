@@ -5,7 +5,7 @@
 use crate::lines::{group_rows, Line};
 use crate::model::Bounds;
 use crate::roles::{self, BODY, HEADING, SIDEBAR};
-use crate::text::{ends_terminal, join_lines_with, starts_lowercase, starts_with_bullet, trailing_hyphen, Hyphen};
+use crate::text::{ends_terminal, has_leader, is_caps_line, join_lines_with, starts_lowercase, starts_with_bullet, trailing_hyphen, Hyphen};
 use crate::xycut::Leaf;
 use std::collections::HashMap;
 
@@ -90,9 +90,55 @@ fn join_rows(rows: &[&Row], keep_hard: bool) -> String {
     t
 }
 
+/// Rows of a grid inside running text (the characteristics of a stat
+/// block): at least three cells far apart, and a neighbouring row of the
+/// same kind with two of its cells starting at the same places (word
+/// spaces of narrow justified lines do not line up from row to row).
+fn grid_rows(lines: &[Line], rows: &[Row]) -> Vec<bool> {
+    let starts: Vec<Vec<f32>> = rows
+        .iter()
+        .map(|r| {
+            let cells = row_cells(lines, r, STAT_CELL_GAP);
+            if cells.len() < 3 {
+                return Vec::new();
+            }
+            cells.iter().skip(1).map(|c| c.iter().map(|&i| lines[i].fb.x).fold(f32::INFINITY, f32::min)).collect()
+        })
+        .collect();
+    let aligned = |a: usize, b: usize| {
+        let tol = 0.5 * rows[a].fs.max(rows[b].fs);
+        starts[a].iter().filter(|x| starts[b].iter().any(|y| (*x - y).abs() < tol)).count() >= 2
+    };
+    (0..rows.len())
+        .map(|i| !starts[i].is_empty() && ((i > 0 && aligned(i, i - 1)) || (i + 1 < rows.len() && aligned(i, i + 1))))
+        .collect()
+}
+
+/// A row opening with a short label and a colon ("Skills:", "Damage
+/// Bonus:"), as the entries of a stat block or a form: up to three words,
+/// each capitalised.
+fn label_start(text: &str) -> bool {
+    let Some((label, _)) = text.trim_start().split_once(':') else {
+        return false;
+    };
+    let words: Vec<&str> = label.split_whitespace().collect();
+    !words.is_empty()
+        && words.len() <= 3
+        && label.chars().count() <= 25
+        && words.iter().all(|w| w.chars().next().is_some_and(|c| c.is_uppercase()))
+        && words.iter().all(|w| w.chars().all(|c| c.is_alphabetic() || c == '\'' || c == '’' || c == '-'))
+}
+
+/// First letter or digit of the text is a capital or a digit (".38
+/// Revolver", "(Central").
+fn starts_upper_or_digit_any(s: &str) -> bool {
+    s.chars().find(|c| c.is_alphanumeric()).is_some_and(|c| c.is_uppercase() || c.is_ascii_digit())
+}
+
 /// Split the rows of a leaf into paragraphs. Returns the paragraphs as row
-/// index ranges plus block metrics.
-fn split_paragraphs(rows: &[Row], drop_caps: &[Bounds]) -> (Vec<std::ops::Range<usize>>, f32, f32) {
+/// index ranges plus block metrics. `cell_rows` marks the rows that are
+/// table rows (see `row_cells`): each is a paragraph of its own.
+fn split_paragraphs(rows: &[Row], drop_caps: &[Bounds], cell_rows: &[bool]) -> (Vec<std::ops::Range<usize>>, f32, f32) {
     let n = rows.len();
     let left = rows.iter().map(|r| r.b.x).fold(f32::INFINITY, f32::min);
     let right = if n >= 3 {
@@ -130,14 +176,30 @@ fn split_paragraphs(rows: &[Row], drop_caps: &[Bounds]) -> (Vec<std::ops::Range<
         let prev_short_j = p.b.x1() < right - 2.0 * fs;
         let prev_short_r = p.b.x1() < right - (0.25 * width).max(2.0 * fs);
 
-        let size_change = (c.fs - p.fs).abs() > 0.15 * fs;
+        // a sentence running on into a lowercase line keeps going through a
+        // moderate size change (OCR text layers size every line by its box)
+        let runs_on = !term && starts_lowercase(&c.text);
+        let size_change = (c.fs - p.fs).abs() > if runs_on { 0.3 } else { 0.15 } * fs;
         let bullet = starts_with_bullet(&c.text);
         let extra_leading = (n >= 3 && step > 1.4 * lead && gap > 0.25 * fs) || (n == 2 && gap > 0.8 * fs);
         // last line of a paragraph: short, and (justified) followed by a new sentence
         let short_end = if justified { prev_short_j && (term || starts_upper_or_digit(&c.text)) } else { prev_short_r && term };
         let indent_change = (indented || outdented) && term;
         let weight_change = p.bold != c.bold && (term || prev_short_j) && trailing_hyphen(&p.text) == Hyphen::None;
-        let split = size_change || bullet || extra_leading || short_end || indent_change || weight_change;
+        // stat blocks, forms: a table row, a labelled entry ("Weapons:")
+        // after a short or finished row, an entry with figures starting in
+        // capitals or digits after a short row with figures of ragged text
+        // ("Kick 30%, damage 1D6")
+        let cells = cell_rows.get(i).copied().unwrap_or(false) || cell_rows.get(i - 1).copied().unwrap_or(false);
+        let labelled = label_start(&c.text) && (term || prev_short_j);
+        let figures = |t: &str| t.chars().any(|ch| ch.is_ascii_digit());
+        let entry = !justified
+            && prev_short_r
+            && starts_upper_or_digit_any(&c.text)
+            && trailing_hyphen(&p.text) == Hyphen::None
+            && figures(&p.text)
+            && figures(&c.text);
+        let split = size_change || bullet || extra_leading || short_end || indent_change || weight_change || cells || labelled || entry;
         if split {
             out.push(start..i);
             start = i;
@@ -174,29 +236,10 @@ fn unit_from_rows(page_idx: usize, leaf_idx: usize, rows: &[&Row], role: &'stati
 
 /// Gap between two cells of a table row, in font sizes.
 const CELL_GAP: f32 = 1.0;
+/// The same inside running text (a stat block's characteristics), where
+/// word spaces of justified or OCR'd lines reach one font size.
+const STAT_CELL_GAP: f32 = 1.5;
 
-/// A dot leader (". . . . 47", "....12, 31") near the end of the text: an
-/// entry of a contents page or an index.
-fn has_leader(text: &str) -> bool {
-    let chars: Vec<char> = text.trim_end().chars().collect();
-    let (mut dots, mut spaces) = (0, 0);
-    for (k, &c) in chars.iter().enumerate() {
-        match c {
-            '.' => {
-                dots += 1;
-                spaces = 0;
-            }
-            ' ' if dots > 0 && spaces == 0 => spaces = 1,
-            _ => {
-                if dots >= 4 && chars.len() - k <= 30 {
-                    return true;
-                }
-                (dots, spaces) = (0, 0);
-            }
-        }
-    }
-    false
-}
 
 /// Ends without punctuation: a label, a list entry, a table cell.
 fn open_end(text: &str) -> bool {
@@ -238,9 +281,32 @@ fn row_cells(lines: &[Line], r: &Row, gap: f32) -> Vec<Vec<usize>> {
 ///   long as the longest, and its sentences run on from row to row in
 ///   lower case); a full row of words followed by one in lower case is one
 ///   entry.
+/// Rows of a contents page or an index (some row has a dot leader): one
+/// item per row; a row starting in lower case under a row without a leader
+/// continues it (a wrapped entry).
+fn contents_items(rows: &[Row]) -> Option<Vec<Vec<usize>>> {
+    let leaders: Vec<bool> = rows.iter().map(|r| has_leader(&r.text)).collect();
+    if !leaders.iter().any(|&l| l) {
+        return None;
+    }
+    let mut items: Vec<Vec<usize>> = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let cont = i > 0 && !leaders[i - 1] && starts_lowercase(&r.text) && !ends_terminal(&rows[i - 1].text);
+        match items.last_mut() {
+            Some(last) if cont => last.extend(&r.idxs),
+            _ => items.push(r.idxs.clone()),
+        }
+    }
+    Some(items)
+}
+
 fn list_items(lines: &[Line], rows: &[Row]) -> Option<Vec<Vec<usize>>> {
     let n = rows.len();
     if n < 3 {
+        // a row or two of a contents page
+        if let Some(items) = contents_items(rows) {
+            return Some(items);
+        }
         // a row or two of a table cut apart from the rest: cells far apart
         let cells: Vec<Vec<Vec<usize>>> = rows.iter().map(|r| row_cells(lines, r, 2.0 * CELL_GAP)).collect();
         return (n > 0 && cells.iter().all(|c| c.len() >= 2)).then(|| cells.into_iter().flatten().collect());
@@ -291,16 +357,7 @@ fn list_items(lines: &[Line], rows: &[Row]) -> Option<Vec<Vec<usize>>> {
             return Some(items);
         }
     }
-    let leaders: Vec<bool> = rows.iter().map(|r| has_leader(&r.text)).collect();
-    if leaders.iter().any(|&l| l) {
-        let mut items: Vec<Vec<usize>> = Vec::new();
-        for (i, r) in rows.iter().enumerate() {
-            let cont = i > 0 && !leaders[i - 1] && starts_lowercase(&r.text) && !ends_terminal(&rows[i - 1].text);
-            match items.last_mut() {
-                Some(last) if cont => last.extend(&r.idxs),
-                _ => items.push(r.idxs.clone()),
-            }
-        }
+    if let Some(items) = contents_items(rows) {
         return Some(items);
     }
     let fs = median(rows.iter().map(|r| r.fs).collect()).unwrap_or(10.0);
@@ -363,28 +420,42 @@ fn leaf_units(page_idx: usize, leaf_idx: usize, lines: &[Line], idxs: &[usize], 
         }
     }
     let splittable = matches!(role, BODY | SIDEBAR | roles::FOOTNOTE);
+    // rows of a table inside running text (the characteristics of a stat
+    // block)
+    let cell_rows = grid_rows(lines, &rows);
     let (ranges, left, right) = if splittable {
-        split_paragraphs(&rows, drop_caps)
+        split_paragraphs(&rows, drop_caps, &cell_rows)
     } else {
         let left = rows.iter().map(|r| r.b.x).fold(f32::INFINITY, f32::min);
         let right = rows.iter().map(|r| r.b.x1()).fold(f32::NEG_INFINITY, f32::max);
         (vec![0..rows.len()], left, right)
     };
-    let count = ranges.len();
-    ranges
-        .into_iter()
-        .enumerate()
-        .map(|(k, rg)| {
-            let rs: Vec<&Row> = rows[rg].iter().collect();
-            let mut u = unit_from_rows(page_idx, leaf_idx, &rs, role, left, right, rows.len(), drop_caps, keep_hard);
-            u.first_in_block = k == 0;
-            u.last_in_block = k + 1 == count;
-            if u.role == BODY && looks_like_heading(&u, &rs, body_fs) {
-                u.role = HEADING;
+    let mut units: Vec<Unit> = Vec::new();
+    for rg in ranges {
+        // a table row: one item per cell
+        if splittable && rg.len() == 1 && cell_rows[rg.start] {
+            for cell in row_cells(lines, &rows[rg.start], STAT_CELL_GAP) {
+                let cell_rows = make_rows(lines, &cell);
+                let rs: Vec<&Row> = cell_rows.iter().collect();
+                let mut u = unit_from_rows(page_idx, leaf_idx, &rs, role, left, right, rows.len(), drop_caps, keep_hard);
+                u.item = true;
+                units.push(u);
             }
-            u
-        })
-        .collect()
+            continue;
+        }
+        let rs: Vec<&Row> = rows[rg].iter().collect();
+        let mut u = unit_from_rows(page_idx, leaf_idx, &rs, role, left, right, rows.len(), drop_caps, keep_hard);
+        if u.role == BODY && looks_like_heading(&u, &rs, body_fs) {
+            u.role = HEADING;
+        }
+        units.push(u);
+    }
+    let count = units.len();
+    for (k, u) in units.iter_mut().enumerate() {
+        u.first_in_block = k == 0;
+        u.last_in_block = k + 1 == count;
+    }
+    units
 }
 
 fn looks_like_heading(u: &Unit, rows: &[&Row], body_fs: f32) -> bool {
@@ -529,11 +600,6 @@ pub struct ParDraft {
     pub joins: Vec<JoinDraft>,
 }
 
-/// Text in capitals: at least three letters, none lower-case.
-fn is_caps_line(text: &str) -> bool {
-    let letters: Vec<char> = text.chars().filter(|c| c.is_alphabetic()).collect();
-    letters.len() >= 3 && letters.iter().all(|c| !c.is_lowercase()) && letters.iter().any(|c| c.is_uppercase())
-}
 
 /// Decide whether `next` continues the paragraph ending with `prev`.
 pub fn can_continue(prev: &Unit, next: &Unit) -> bool {
@@ -622,6 +688,16 @@ pub fn stitch(units: &[Unit], enable: bool, keep_hard: bool) -> Vec<ParDraft> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_open_stat_block_entries() {
+        for t in ["Skills: Bargain 33%", "Damage Bonus: +1D4", "Weapons:", "SPECIAL: plus 1 to APP."] {
+            assert!(label_start(t), "{t}");
+        }
+        for t in ["He said: no", "the time: 9 p.m.", "1920: a year", "Note that the rule: x", "Monday morning at the station: crowds"] {
+            assert!(!label_start(t), "{t}");
+        }
+    }
 
     #[test]
     fn capital_lines_are_titles() {

@@ -1,7 +1,7 @@
 import * as pdfjsLib from './assets/pdfjs/pdf.min.mjs';
 import { extractPage } from './extract.js';
 import { serializeLayoutTree, serializeUnits, serializeParagraphsText, parseTranslations } from './export.js';
-import { pseudoTranslate, renderTranslationLayer } from './translate.js';
+import { pseudoTranslate, renderTranslationLayer, TRANSLATION_FONTS, setTranslationFont, translationFont, customFontFamily, fontInstalled } from './translate.js';
 import { ImageDocument, zipSource, filesSource, looksLikeZip, isImageName } from './imagedoc.js';
 import { rasterizePage, recognizeCanvas, formatBytes, ocrSummary, LOW_CONF, OCR_DPI } from './ocr.js';
 
@@ -51,7 +51,8 @@ const state = {
 
   pageData: new Map(),       // pageNum → PageInput sent to Rust (PDF points)
   textLayer: new Map(),      // pageNum → PageInput as extracted from the PDF (text layer)
-  pageKinds: new Map(),      // pageNum → { kind: 'text'|'scan', chars, imageCover, reason }
+  pageKinds: new Map(),      // pageNum → { kind: 'text'|'scan'|'ocr-layer', chars, imageCover, reason }
+  ocrLayerChoice: null,      // scans with a Tesseract text layer: 'ocr' (recognise again) | 'layer' | null (not asked yet)
   ocrResults: new Map(),     // pageNum → { page, items, scale, dpi } from `ocr_page`
   pageModes: new Map(),      // pageNum → 'text'|'ocr' (overrides the document mode)
   ocrDeclined: false,        // the user refused the model download in this session
@@ -162,7 +163,7 @@ function cacheElements() {
     inputPageNum: 'input-page-num', txtPageTotal: 'txt-page-total', btnZoomIn: 'btn-zoom-in', btnZoomOut: 'btn-zoom-out',
     txtZoomPercent: 'txt-zoom-percent', chkShowChars: 'chk-show-chars', chkShowBlocks: 'chk-show-blocks',
     chkShowProjections: 'chk-show-projections', chkShowFlow: 'chk-show-flow', chkShowTranslation: 'chk-show-translation',
-    btnPseudo: 'btn-pseudo', btnImportTr: 'btn-import-tr', btnTranslate: 'btn-translate', selectTrLang: 'select-tr-lang', chkXray: 'chk-xray', trFileSelector: 'tr-file-selector', analysisStatus: 'analysis-status',
+    btnPseudo: 'btn-pseudo', btnImportTr: 'btn-import-tr', btnTranslate: 'btn-translate', selectTrLang: 'select-tr-lang', selectTrFont: 'select-tr-font', inputTrFont: 'input-tr-font', trFontList: 'tr-font-list', chkXray: 'chk-xray', trFileSelector: 'tr-file-selector', analysisStatus: 'analysis-status',
     chkAutoGutter: 'chk-auto-gutter', selectAutoStrategy: 'select-auto-strategy', chkUseTags: 'chk-use-tags', chkStitch: 'chk-stitch',
     pdfCanvas: 'pdf-canvas', overlayCanvas: 'overlay-canvas', translationLayer: 'translation-layer',
     canvasContainer: 'canvas-container', spinner: 'loading-spinner',
@@ -182,6 +183,7 @@ function cacheElements() {
     ocrModelsDialog: 'ocr-models-dialog', ocrModelsWhy: 'ocr-models-why', ocrModelsFiles: 'ocr-models-files',
     ocrModelsWhere: 'ocr-models-where', snapOcr: 'snap-ocr', snapOcrText: 'snap-ocr-text',
     snapOcrTextLayerLabel: 'snap-ocr-textlayer-label',
+    ocrLayerDialog: 'ocr-layer-dialog', ocrLayerWhy: 'ocr-layer-why',
   };
   for (const [k, id] of Object.entries(ids)) el[k] = document.getElementById(id);
 }
@@ -264,6 +266,7 @@ function registerEvents() {
     }
   });
   try { const l = localStorage.getItem('trLang'); if (l && [...el.selectTrLang.options].some(o => o.value === l)) el.selectTrLang.value = l; } catch {}
+  setupTranslationFont();
   const applyXray = () => {
     document.body.classList.toggle('no-xray', !el.chkXray.checked);
     try { localStorage.setItem('xray', el.chkXray.checked ? '1' : '0'); } catch {}
@@ -527,6 +530,7 @@ async function loadDocument(name, open) {
     state.pageData.clear();
     state.textLayer.clear();
     state.pageKinds.clear();
+    state.ocrLayerChoice = null;
     state.ocrResults.clear();
     state.pageModes.clear();
     state.ocrFailed.clear();
@@ -598,6 +602,8 @@ async function extractDocument(token) {
   if (token !== state.loadToken) return;
   state.extractionDone = true;
   await classifyPages();
+  await askOcrLayer();
+  if (token !== state.loadToken) return;
   const ocrRan = await prepareTextSources(token);
   if (token !== state.loadToken) return;
   await runAnalysis(!ocrRan);
@@ -615,7 +621,9 @@ async function extractDocument(token) {
 function effectiveMode(p) {
   const mode = state.pageModes.get(p) || el.selectOcrDoc.value;
   if (mode !== 'auto') return mode;
-  if (state.pageKinds.get(p)?.kind !== 'scan') return 'text';
+  const kind = state.pageKinds.get(p)?.kind;
+  // a scan with a Tesseract layer is recognised again only if the user agreed
+  if (kind !== 'scan' && !(kind === 'ocr-layer' && state.ocrLayerChoice === 'ocr')) return 'text';
   return state.ocrResults.get(p)?.comic?.isComic ? 'comic' : 'ocr';
 }
 
@@ -639,6 +647,27 @@ async function classifyPages() {
   } catch (err) {
     console.warn('Page classification failed:', err);
   }
+}
+
+/**
+ * Scans that already carry a Tesseract text layer: ask once per document
+ * whether to recognise them again with PaddleOCR (automatic mode only).
+ */
+async function askOcrLayer() {
+  if (!isTauri() || state.ocrLayerChoice || el.selectOcrDoc.value !== 'auto') return;
+  const n = [...state.pageKinds.values()].filter(k => k.kind === 'ocr-layer').length;
+  if (!n) return;
+  el.ocrLayerWhy.textContent = n === state.totalPageCount
+    ? `Questo PDF è una scansione con uno strato di testo già riconosciuto da Tesseract (${n} ${n === 1 ? 'pagina' : 'pagine'}).`
+    : `${n} ${n === 1 ? 'pagina' : 'pagine'} di questo PDF ${n === 1 ? 'è una scansione' : 'sono scansioni'} con uno strato di testo già riconosciuto da Tesseract.`;
+  const answer = await new Promise((resolve) => {
+    el.ocrLayerDialog.addEventListener('close', () => resolve(el.ocrLayerDialog.returnValue), { once: true });
+    el.ocrLayerDialog.returnValue = '';
+    el.ocrLayerDialog.showModal();
+  });
+  state.ocrLayerChoice = answer === 'ocr' ? 'ocr' : 'layer';
+  // a new explicit choice asks for the models again
+  if (state.ocrLayerChoice === 'ocr') state.ocrDeclined = false;
 }
 
 /**
@@ -773,6 +802,9 @@ async function applyTextSources() {
   refreshOcrControls();
   if (!state.pdfDoc || !state.extractionDone) return;
   const token = state.loadToken;
+  // back to automatic on a document opened in another mode: ask now
+  await askOcrLayer();
+  if (token !== state.loadToken) return;
   await prepareTextSources(token);
   if (token !== state.loadToken) return;
   await runAnalysis(false);
@@ -865,7 +897,7 @@ async function ensureOcrModels(pages) {
   if (status.installed) return true;
   if (state.ocrDeclined) return false;
 
-  el.ocrModelsWhy.textContent = `${pages} ${pages === 1 ? 'pagina non ha' : 'pagine non hanno'} testo selezionabile e ${pages === 1 ? 'richiede' : 'richiedono'} l'OCR · modello: ${status.label}.`;
+  el.ocrModelsWhy.textContent = `${pages} ${pages === 1 ? 'pagina richiede' : 'pagine richiedono'} l'OCR · modello: ${status.label}.`;
   el.ocrModelsFiles.innerHTML = '';
   for (const f of status.files.filter(f => !f.present)) {
     const li = document.createElement('li');
@@ -915,7 +947,7 @@ function refreshOcrControls() {
   const res = state.ocrResults.get(p);
   const usingOcr = usesOcr(mode) && res && state.pageData.get(p)?.items === res.items;
   const comic = usingOcr && mode === 'comic';
-  el.ocrPageKind.textContent = !kind ? '—' : (kind.kind === 'scan' ? 'scansione' : 'testo') + (comic ? ' · fumetto' : usingOcr ? ' · OCR' : '');
+  el.ocrPageKind.textContent = !kind ? '—' : ({ scan: 'scansione', 'ocr-layer': 'scansione + strato Tesseract' }[kind.kind] || 'testo') + (comic ? ' · fumetto' : usingOcr ? ' · OCR' : '');
   if (!kind) { el.ocrHint.hidden = true; return; }
   let hint = `Classificazione: ${kind.reason}.`;
   if (usingOcr) {
@@ -1817,6 +1849,50 @@ async function recomputePieces() {
   }
 }
 
+/** Font picker of the translation: presets (marked when not installed), or a typed name. */
+function setupTranslationFont() {
+  const custom = el.selectTrFont.querySelector('option[value="custom"]');
+  for (const [key, f] of Object.entries(TRANSLATION_FONTS)) {
+    const o = document.createElement('option');
+    o.value = key;
+    o.textContent = f.label + (fontInstalled(f.probe) ? '' : ' · non installato, sostituto');
+    el.selectTrFont.insertBefore(o, custom);
+  }
+  // suggestions for "Altro…": common narrow faces that are installed
+  for (const name of ['Arial Narrow', 'Roboto Condensed', 'Open Sans Condensed', 'Bahnschrift', 'Segoe UI', 'Calibri', 'Cambria', 'Garamond', 'Book Antiqua', 'Tahoma', 'Verdana']) {
+    if (!fontInstalled(name)) continue;
+    const o = document.createElement('option');
+    o.value = name;
+    el.trFontList.appendChild(o);
+  }
+  const apply = () => {
+    const v = el.selectTrFont.value;
+    el.inputTrFont.hidden = v !== 'custom';
+    const name = el.inputTrFont.value.trim();
+    if (v === 'custom') {
+      el.inputTrFont.classList.toggle('missing', !!name && !fontInstalled(name));
+      el.inputTrFont.title = name && !fontInstalled(name) ? `"${name}" non è installato: si usa un carattere sostitutivo` : 'Nome del carattere installato (es. Roboto Condensed)';
+    }
+    setTranslationFont(v === 'custom' ? { family: customFontFamily(name), stretch: '', name } : TRANSLATION_FONTS[v] ? { ...TRANSLATION_FONTS[v], name: TRANSLATION_FONTS[v].probe } : null);
+    try {
+      localStorage.setItem('trFont', v);
+      localStorage.setItem('trFontCustom', name);
+    } catch {}
+  };
+  try {
+    const v = localStorage.getItem('trFont');
+    if (v && [...el.selectTrFont.options].some(o => o.value === v)) el.selectTrFont.value = v;
+    el.inputTrFont.value = localStorage.getItem('trFontCustom') || '';
+  } catch {}
+  apply();
+  el.selectTrFont.addEventListener('change', () => {
+    apply();
+    if (el.selectTrFont.value === 'custom') el.inputTrFont.focus();
+    refreshTranslationLayer();
+  });
+  el.inputTrFont.addEventListener('change', () => { apply(); refreshTranslationLayer(); });
+}
+
 function refreshTranslationLayer() {
   const show = el.chkShowTranslation.checked;
   el.translationLayer.style.display = show ? 'block' : 'none';
@@ -2019,7 +2095,9 @@ function setupResizableSidebars() {
 // Snapshots: settings + page data + manual vs automatic results, for tuning
 // --------------------------------------------------------------------------
 
-const SNAPSHOT_VERSION = 1;
+// 2: no verdict and no reference segmentation (the note describes the
+// problem); a translation section and a second view with the translation
+const SNAPSHOT_VERSION = 2;
 
 function describeOptions(o) {
   if (!o) return '—';
@@ -2038,9 +2116,6 @@ function openSnapshotDialog() {
   }
   el.snapPage.textContent = state.pageNum;
   el.snapSettings.textContent = describeOptions(state.docOptions);
-  // default verdict follows the mode in use
-  const manual = !!state.docOptions?.manual;
-  el.snapshotDialog.querySelector(`input[name="verdict"][value="${manual ? 'manual-better' : 'reference'}"]`).checked = true;
   el.snapNote.value = '';
   // OCR pages: reference transcription for the OCR evaluation
   const ocr = currentOcr();
@@ -2140,9 +2215,156 @@ function viewPng() {
   }
 }
 
+/** CSS colour that paints nothing. */
+const isClear = c => !c || c === 'transparent' || /^rgba\(.*,\s*0\)$/.test(c);
+
+/**
+ * Copy a rendered translation layer onto `ctx`, whose units are the
+ * layer's CSS pixels: box backgrounds, balloon covers and every character
+ * where the browser laid it out (wrapping, justification and hyphens as on
+ * screen). Selection outlines are left out; boxes whose text does not fit
+ * get the amber border they have on screen.
+ */
+/** Computed `font-stretch` (a percentage) → the canvas keyword. */
+const STRETCH_KEYWORDS = { '50%': 'ultra-condensed', '62.5%': 'extra-condensed', '75%': 'condensed', '87.5%': 'semi-condensed', '100%': 'normal', '112.5%': 'semi-expanded', '125%': 'expanded' };
+
+function paintTranslationLayer(ctx, layer) {
+  const o = layer.getBoundingClientRect();
+  const local = r => ({ x: r.left - o.left, y: r.top - o.top, w: r.width, h: r.height });
+  const range = document.createRange();
+  const isLetter = ch => /[\p{L}\p{N}]/u.test(ch);
+  const drawText = (node, clip) => {
+    const cs = getComputedStyle(node);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(clip.x, clip.y, clip.w, clip.h);
+    ctx.clip();
+    ctx.font = cs.font;
+    ctx.fontStretch = STRETCH_KEYWORDS[cs.fontStretch] || 'normal';
+    ctx.fillStyle = cs.color;
+    ctx.textBaseline = 'alphabetic';
+    const m = ctx.measureText('Hg');
+    const asc = m.fontBoundingBoxAscent, desc = m.fontBoundingBoxDescent;
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+      const text = t.data;
+      const rects = [];
+      for (let i = 0; i < text.length; i++) {
+        range.setStart(t, i);
+        range.setEnd(t, i + 1);
+        const rs = range.getClientRects();
+        rects.push(rs.length ? local(rs[0]) : null);
+      }
+      for (let i = 0; i < text.length; i++) {
+        const r = rects[i];
+        if (!r || !r.w || /\s/.test(text[i])) continue;
+        // the glyph box is the font's ascent + descent: baseline at its share
+        const base = r.y + (r.h * asc) / (asc + desc);
+        ctx.fillText(text[i], r.x, base);
+        // a word broken by automatic hyphenation: the hyphen is not in the text
+        const n = rects[i + 1];
+        if (n && n.y > r.y + r.h / 2 && isLetter(text[i]) && isLetter(text[i + 1])) ctx.fillText('-', r.x + r.w, base);
+      }
+    }
+    ctx.restore();
+  };
+  for (const node of layer.querySelectorAll('.tr-seg, .tr-balloon-cover, .tr-balloon-line')) {
+    // a rotated box (rotated text): measured upright, drawn turned about its
+    // centre, as the CSS transform does on screen
+    const rot = Number(node.dataset.rot) || 0;
+    if (rot) {
+      node.style.transform = 'none';
+      const u = local(node.getBoundingClientRect());
+      ctx.save();
+      ctx.translate(u.x + u.w / 2, u.y + u.h / 2);
+      ctx.rotate((rot * Math.PI) / 180);
+      ctx.translate(-(u.x + u.w / 2), -(u.y + u.h / 2));
+    }
+    try {
+      paintNode(node);
+    } finally {
+      if (rot) {
+        ctx.restore();
+        node.style.transform = `rotate(${rot}deg)`;
+      }
+    }
+  }
+  function paintNode(node) {
+    const cs = getComputedStyle(node);
+    const r = local(node.getBoundingClientRect());
+    if (node.classList.contains('tr-balloon-cover')) {
+      const nums = (cs.clipPath.match(/-?[\d.]+(?=px)/g) || []).map(Number);
+      if (nums.length < 6 || isClear(cs.backgroundColor)) return;
+      ctx.beginPath();
+      for (let i = 0; i + 1 < nums.length; i += 2) ctx.lineTo(r.x + nums[i], r.y + nums[i + 1]);
+      ctx.closePath();
+      ctx.fillStyle = cs.backgroundColor;
+      ctx.fill();
+      return;
+    }
+    if (node.classList.contains('tr-seg') && !isClear(cs.backgroundColor)) {
+      ctx.fillStyle = cs.backgroundColor;
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+    }
+    drawText(node, node.classList.contains('tr-seg') ? r : { x: 0, y: 0, w: o.width, h: o.height });
+    if (node.classList.contains('overflow')) {
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.9)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
+    }
+  }
+}
+
+/** The current page with its translation over it (no block overlay), or
+ * null when the page has no translation. The layer is rendered off-screen,
+ * whether or not the translation is shown. */
+function translationPng() {
+  const p = state.pageNum;
+  const onPage = par => state.pieces.has(par.id) && par.segments.some(s => s.pageNum === p);
+  if (!state.doc || !state.doc.paragraphs.some(onPage)) return null;
+  const layer = document.createElement('div');
+  layer.className = 'translation-layer';
+  layer.style.display = 'block';
+  layer.style.visibility = 'hidden';
+  layer.style.width = el.translationLayer.style.width;
+  layer.style.height = el.translationLayer.style.height;
+  el.translationLayer.parentNode.appendChild(layer);
+  try {
+    renderTranslationLayer(layer, state.doc, state.pieces, p, state.zoomScale, null, el.pdfCanvas);
+    const c = document.createElement('canvas');
+    c.width = el.pdfCanvas.width;
+    c.height = el.pdfCanvas.height;
+    const ctx = c.getContext('2d');
+    ctx.drawImage(el.pdfCanvas, 0, 0);
+    const k = c.width / (layer.getBoundingClientRect().width || c.width);
+    ctx.scale(k, k);
+    paintTranslationLayer(ctx, layer);
+    return c.toDataURL('image/png');
+  } catch (err) {
+    console.warn('Snapshot translation image unavailable:', err);
+    return null;
+  } finally {
+    layer.remove();
+  }
+}
+
+/** Translation of the paragraphs on `pageNum`: full text and the piece
+ * drawn in each segment; null without translations. */
+function pageTranslation(pageNum) {
+  if (!state.doc || state.translations.size === 0) return null;
+  const paragraphs = state.doc.paragraphs
+    .filter(p => state.translations.has(p.id) && p.segments.some(s => s.pageNum === pageNum))
+    .map(p => ({ id: p.id, role: p.role, source: p.text, text: state.translations.get(p.id), pieces: state.pieces.get(p.id) || null }));
+  return {
+    source: state.translationSource,
+    lang: state.translationSource === 'google' ? el.selectTrLang.value : null,
+    font: translationFont() ? { name: translationFont().name, family: translationFont().family, stretch: translationFont().stretch || null } : null,
+    paragraphs,
+  };
+}
+
 async function saveSnapshot() {
   const pageNum = state.pageNum;
-  const verdict = el.snapshotDialog.querySelector('input[name="verdict"]:checked')?.value || 'reference';
   const note = el.snapNote.value.trim();
   const current = state.docOptions;
   const pages = [pageNum - 1, pageNum, pageNum + 1].map(p => state.pageData.get(p)).filter(Boolean);
@@ -2161,9 +2383,6 @@ async function saveSnapshot() {
 
     const curSum = pageSummary(subCurrent, pageNum, current);
     const autoSum = pageSummary(subAutoSame, pageNum, autoSameOpts);
-    let reference = null;
-    if (verdict === 'manual-better' || verdict === 'reference') reference = { source: 'snapshot-settings', leaves: curSum.leaves };
-    else if (verdict === 'auto-better') reference = { source: 'auto-same-priority', leaves: autoSum.leaves };
 
     const snapshot = {
       kind: 'pdf-xray-snapshot',
@@ -2172,7 +2391,6 @@ async function saveSnapshot() {
       file: state.fileName,
       pageNum,
       pageCount: state.totalPageCount,
-      verdict,
       note,
       settings: {
         options: current,
@@ -2195,14 +2413,16 @@ async function saveSnapshot() {
         autoSamePriority: autoSum,
         autoDefault: pageSummary(subAutoDefault, pageNum, autoDefaultOpts),
       },
-      reference,
+      translation: pageTranslation(pageNum),
       pages,
     };
 
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
     const base = (state.fileName || 'document').replace(/\.pdf$/i, '').slice(0, 40);
-    const stem = `${base}_p${pageNum}_${verdict}_${stamp}`;
+    const stem = `${base}_p${pageNum}_${stamp}`;
     const png = el.snapPng.checked ? viewPng() : null;
+    const trPng = el.snapPng.checked ? translationPng() : null;
+    if (trPng) snapshot.translationImage = `${stem.replace(/[^\p{L}\p{N}._-]/gu, '_')}_tr.png`;
     let ocrPng = null;
     const ocrRes = currentOcr();
     if (ocrRes && isTauri()) {
@@ -2214,11 +2434,12 @@ async function saveSnapshot() {
     const json = JSON.stringify(snapshot, null, 1);
 
     if (isTauri()) {
-      const path = await invoke('save_snapshot', { fileStem: stem, json, pngBase64: png, ocrPngBase64: ocrPng });
+      const path = await invoke('save_snapshot', { fileStem: stem, json, pngBase64: png, ocrPngBase64: ocrPng, trPngBase64: trPng });
       setStatus(`Snapshot salvato: ${path}`, 'ok');
       try { await window.__TAURI__.opener?.revealItemInDir(path); } catch (_) { /* best effort */ }
     } else {
       download(json, `${stem}.json`, 'application/json');
+      if (trPng) { const a = document.createElement('a'); a.href = trPng; a.download = `${stem}_tr.png`; a.click(); }
       setStatus('Snapshot scaricato.', 'ok');
     }
   } catch (err) {

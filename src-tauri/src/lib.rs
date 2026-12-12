@@ -55,11 +55,19 @@ fn decode_data_url(b64: &str) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| e.to_string())
 }
 
-/// Save a settings/layout snapshot (JSON), an optional PNG of the view and,
-/// for OCR pages, the image given to the OCR (`<stem>_ocr.png`, referenced
-/// by the JSON). Returns the path of the JSON file.
+/// Save a settings/layout snapshot (JSON), an optional PNG of the view, the
+/// view with the translation over it (`<stem>_tr.png`) and, for OCR pages,
+/// the image given to the OCR (`<stem>_ocr.png`); the JSON names both.
+/// Returns the path of the JSON file.
 #[tauri::command]
-fn save_snapshot(app: tauri::AppHandle, file_stem: String, json: String, png_base64: Option<String>, ocr_png_base64: Option<String>) -> Result<String, String> {
+fn save_snapshot(
+    app: tauri::AppHandle,
+    file_stem: String,
+    json: String,
+    png_base64: Option<String>,
+    ocr_png_base64: Option<String>,
+    tr_png_base64: Option<String>,
+) -> Result<String, String> {
     let dir = snapshot_dir(&app)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
     let stem: String = file_stem
@@ -73,6 +81,9 @@ fn save_snapshot(app: tauri::AppHandle, file_stem: String, json: String, png_bas
     }
     if let Some(b64) = ocr_png_base64 {
         std::fs::write(dir.join(format!("{}_ocr.png", stem)), decode_data_url(&b64)?).map_err(|e| e.to_string())?;
+    }
+    if let Some(b64) = tr_png_base64 {
+        std::fs::write(dir.join(format!("{}_tr.png", stem)), decode_data_url(&b64)?).map_err(|e| e.to_string())?;
     }
     Ok(json_path.to_string_lossy().into_owned())
 }
