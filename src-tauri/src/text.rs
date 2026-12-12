@@ -92,6 +92,51 @@ pub enum Hyphen {
     Hard,
 }
 
+/// Letters and digits of a text, a kanji / kana / hangul syllable counting
+/// as two (one of them is a word, or most of one): text with fewer than two
+/// is a stray mark (comic pages drop it), but "死" or "目" alone is speech.
+pub fn text_weight(s: &str) -> usize {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| if is_cjk(c) || ('\u{AC00}'..='\u{D7AF}').contains(&c) { 2 } else { 1 })
+        .sum()
+}
+
+/// Chinese / Japanese characters and punctuation (kana, kanji, CJK symbols,
+/// full-width forms): text written without spaces between words.
+pub fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x2E80..=0x2FDF      // radicals
+        | 0x3000..=0x30FF    // CJK punctuation, hiragana, katakana
+        | 0x31F0..=0x31FF    // katakana extensions
+        | 0x3400..=0x4DBF    // kanji extension A
+        | 0x4E00..=0x9FFF    // kanji
+        | 0xF900..=0xFAFF    // compatibility kanji
+        | 0xFF00..=0xFFEF    // full-width forms, half-width katakana
+    )
+}
+
+/// Whether two pieces of text joined on one line need a space between
+/// them: not when either side of the join is CJK.
+pub fn needs_space(a: &str, b: &str) -> bool {
+    match (a.trim_end().chars().last(), b.trim_start().chars().next()) {
+        (Some(x), Some(y)) => !(is_cjk(x) || is_cjk(y)),
+        _ => false,
+    }
+}
+
+/// Join pieces of text with a space, except next to CJK characters.
+pub fn join_words<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for p in parts {
+        if !out.is_empty() && needs_space(&out, p) {
+            out.push(' ');
+        }
+        out.push_str(p);
+    }
+    out
+}
+
 pub fn trailing_hyphen(s: &str) -> Hyphen {
     let t = s.trim_end();
     let mut it = t.chars().rev();
@@ -147,6 +192,7 @@ pub fn join_lines_with(a: &str, b: &str, keep_hard_hyphens: bool) -> (String, bo
                 (format!("{}{}", a_t, b_t), true)
             }
         }
+        Hyphen::None if !needs_space(a_t, b_t) => (format!("{}{}", a_t, b_t), false),
         Hyphen::None => (format!("{} {}", a_t, b_t), false),
     }
 }
@@ -277,9 +323,54 @@ pub fn font_is_italic(name: &str) -> bool {
     }
 }
 
+/// Dots of a leader: an ellipsis, even spaced (". . . ."), has fewer.
+const LEADER_DOTS: usize = 6;
+
+/// A dot leader (". . . . . . 47", "....12, 31", or ending the text when the
+/// number is a line of its own) near the end of the text: an entry of a
+/// contents page or an index.
+pub fn has_leader(text: &str) -> bool {
+    let chars: Vec<char> = text.trim_end().chars().collect();
+    let (mut dots, mut spaces) = (0, 0);
+    for (k, &c) in chars.iter().enumerate() {
+        match c {
+            '.' => {
+                dots += 1;
+                spaces = 0;
+            }
+            ' ' if dots > 0 && spaces == 0 => spaces = 1,
+            _ => {
+                if dots >= LEADER_DOTS && chars.len() - k <= 30 {
+                    return true;
+                }
+                (dots, spaces) = (0, 0);
+            }
+        }
+    }
+    // the page number set apart, as a line of its own
+    dots >= LEADER_DOTS
+}
+
+/// Text in capitals: at least three letters, none lower-case.
+pub fn is_caps_line(text: &str) -> bool {
+    let letters: Vec<char> = text.chars().filter(|c| c.is_alphabetic()).collect();
+    letters.len() >= 3 && letters.iter().all(|c| !c.is_lowercase()) && letters.iter().any(|c| c.is_uppercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dot_leaders() {
+        assert!(has_leader("Introduction . . . . . . . . . . . . .v"));
+        assert!(has_leader("Catholic ..........6, 9, 15, 19, 24"));
+        assert!(has_leader("Clare Melford . . . . . . . . . . ."));
+        // an ellipsis, even spaced, is not a leader
+        assert!(!has_leader("twenty yards . . . ."));
+        assert!(!has_leader("into its eyes . . . . Then it turned"));
+        assert!(!has_leader("Wait.... what?"));
+    }
 
     #[test]
     fn joins_fragments_by_gap() {
@@ -344,5 +435,21 @@ mod tests {
     #[test]
     fn ligatures() {
         assert_eq!(normalize_fragment("e\u{FB03}cient\n"), "efficient");
+    }
+
+    #[test]
+    fn one_kanji_weighs_as_a_word() {
+        assert_eq!(text_weight("死…!?"), 2);
+        assert_eq!(text_weight("a."), 1);
+        assert_eq!(text_weight("말"), 2);
+        assert_eq!(text_weight("OK!"), 2);
+    }
+
+    #[test]
+    fn cjk_lines_join_without_spaces() {
+        assert_eq!(join_lines("しかし今度のキラは", "Lの使ったような").0, "しかし今度のキラはLの使ったような");
+        assert_eq!(join_lines("……", "考えているんです").0, "……考えているんです");
+        assert_eq!(join_lines("dark street,", "but").0, "dark street, but");
+        assert_eq!(join_words(["それに", "ほとんど", "OK", "fine"]), "それにほとんどOK fine");
     }
 }

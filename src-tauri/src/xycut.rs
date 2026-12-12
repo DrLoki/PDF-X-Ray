@@ -7,6 +7,7 @@
 
 use crate::lines::{group_rows, weighted_mode, Line};
 use crate::model::{AnalysisOptions, Bounds, CutDiag, Formatting, Gap, LayoutNode, Projections};
+use crate::text::{ends_terminal, starts_lowercase};
 use std::collections::HashMap;
 
 const MAX_DEPTH: usize = 24;
@@ -273,20 +274,47 @@ impl<'a> Ctx<'a> {
         }
         clusters.sort_by(|a, b| b.1.cmp(&a.1));
         let need = ((multi as f32 * 0.25).ceil() as usize).max(2);
-        let (split, count) = clusters[0];
-        if count < need {
-            return None;
+        // The most voted split first; a split whose isolation would slice
+        // running text (a table's inner gap above a two-column passage)
+        // gives way to the next one.
+        // A split that is not the page's gives way to the next one, if that
+        // one holds; otherwise the first split is used as it always was.
+        let mut first: Option<Option<Plan>> = None;
+        for (k, &(split, count)) in clusters.iter().take_while(|c| c.1 >= need).enumerate() {
+            match self.split_plan(idxs, &bb, split, count, min_gap, dom, k > 0) {
+                Err(plan) => {
+                    if first.is_none() {
+                        first = Some(plan);
+                    }
+                }
+                Ok(plan) if k == 0 => return plan,
+                Ok(Some(plan)) if matches!(plan.kind, "per-row" | "per-row-side") => return Some(plan),
+                Ok(_) => {}
+            }
         }
+        first.flatten()
+    }
+
+    /// Plan for a vertical split at `split` voted by `count` rows (see
+    /// `per_row_plan`): `Ok(None)` when no clean cut can be made, `Err`
+    /// when the split is not the page's and the next one should be tried
+    /// (carrying the plan this split would give if none of them holds).
+    /// `fallback`: a less voted split, tried because the first one was not
+    /// the page's.
+    #[allow(clippy::too_many_arguments)]
+    fn split_plan(&self, idxs: &[usize], bb: &Bounds, split: f32, count: usize, min_gap: f32, dom: f32, fallback: bool) -> Result<Option<Plan>, Option<Plan>> {
         let crossing: Vec<usize> = idxs.iter().copied().filter(|&i| {
             let b = &self.lines[i].b;
             b.x < split - 1.0 && b.x1() > split + 1.0
         }).collect();
         if crossing.is_empty() {
-            return Some(Plan { axis: Axis::X, splits: vec![split], strength: min_gap, kind: "per-row" });
+            return Ok(Some(Plan { axis: Axis::X, splits: vec![split], strength: min_gap, kind: "per-row" }));
         }
         // Horizontal cuts at the top/bottom edges of the crossing lines,
-        // where no other line straddles the cut.
+        // where no other line straddles the cut. `sliced` counts the cuts
+        // that would part two lines of running text beside a crossing line.
         let mut ys: Vec<f32> = Vec::new();
+        let mut sliced = 0usize;
         for &c in &crossing {
             let b = self.lines[c].b;
             for y in [b.y - 0.01, b.y1() + 0.01] {
@@ -295,17 +323,41 @@ impl<'a> Ctx<'a> {
                     l.y < y && l.y1() > y
                 });
                 if !straddled && y > bb.y && y < bb.y1() {
+                    if self.slices_text_beside(idxs, &b, y, dom) {
+                        sliced += 1;
+                    }
                     ys.push(y);
                 }
             }
         }
         ys.sort_by(|a, b| a.total_cmp(b));
         ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        // Far more lines run across the split than vote for it, and
+        // isolating them would slice the running text beside them: they are
+        // a column of their own and the votes come from something local,
+        // such as the inner gaps of a table above a two-column passage. The
+        // next split is tried; there, a few more crossing lines than votes
+        // (the first column of that table hanging over the page's gutter)
+        // go to the side their row points to (`side_of_crossing`).
+        if sliced > 0 && crossing.len() > count {
+            if crossing.len() * 4 > count * 5 {
+                return Err(self.isolate_plan(ys, crossing.len(), count, split, min_gap));
+            }
+            if fallback {
+                return Ok(Some(Plan { axis: Axis::X, splits: vec![split], strength: min_gap * 0.5, kind: "per-row-side" }));
+            }
+        }
+        Ok(self.isolate_plan(ys, crossing.len(), count, split, min_gap))
+    }
+
+    /// Isolate the `crossing` lines with the horizontal cuts `ys`, or cut at
+    /// `split` assigning them by centre (see `per_row_plan`).
+    fn isolate_plan(&self, ys: Vec<f32>, crossing: usize, count: usize, split: f32, min_gap: f32) -> Option<Plan> {
         // Isolating a spanning title or an indented list takes a few cuts;
         // needing far more cuts than there are voting rows means the
         // "column" is a local feature (OCR drop-cap debris, a short indented
         // run) and isolating would shatter running text into single lines.
-        if !ys.is_empty() && crossing.len() > count && ys.len() > 2 * count + 2 {
+        if !ys.is_empty() && crossing > count && ys.len() > 2 * count + 2 {
             return None;
         }
         if !ys.is_empty() {
@@ -314,11 +366,68 @@ impl<'a> Ctx<'a> {
         // Cannot isolate the crossing lines. When more lines run across the
         // split than vote for it, the votes are word spaces of loosely
         // justified lines, not a column boundary.
-        if crossing.len() > count {
+        if crossing > count {
             return None;
         }
         // Otherwise still cut, assigning the crossing lines by centre.
         Some(Plan { axis: Axis::X, splits: vec![split], strength: min_gap * 0.5, kind: "per-row-centre" })
+    }
+
+    /// Side of a vertical split at `split` for line `i` when it runs across
+    /// it or reaches into the gutter, from its neighbours on the same row:
+    /// with neighbours on one side only, the line starts (or ends) the row
+    /// and goes to the other side; with neighbours on both sides it starts
+    /// a column of its own (right) when a gutter-wide gap (`min_gap`) parts
+    /// it from its left neighbours, else it ends the left one. None when
+    /// the line is away from the split or has no neighbours (its centre
+    /// decides).
+    fn side_of_crossing(&self, idxs: &[usize], i: usize, split: f32, min_gap: f32) -> Option<bool> {
+        let b = &self.lines[i].b;
+        // across the split, or reaching into the gutter from its left
+        if !(b.x < split - 1.0 && b.x1() > split - 0.5 * min_gap) {
+            return None;
+        }
+        let (mut gap_l, mut gap_r) = (f32::INFINITY, f32::INFINITY);
+        for &j in idxs {
+            let o = &self.lines[j].b;
+            if j == i || (o.y1().min(b.y1()) - o.y.max(b.y)) < 0.5 * o.h.min(b.h) {
+                continue;
+            }
+            if o.x1() <= b.x + 0.5 {
+                gap_l = gap_l.min(b.x - o.x1());
+            } else if o.x >= b.x1() - 0.5 {
+                gap_r = gap_r.min(o.x - b.x1());
+            }
+        }
+        match (gap_l.is_finite(), gap_r.is_finite()) {
+            (false, false) => None,
+            (true, false) => Some(false),
+            (false, true) => Some(true),
+            (true, true) => Some(gap_l >= min_gap),
+        }
+    }
+
+    /// Whether a horizontal cut at `y` (an edge of the crossing line `c`)
+    /// separates two consecutive lines of running text beside `c`: the
+    /// sentence goes on from one to the other (table rows beside it may be
+    /// cut apart).
+    fn slices_text_beside(&self, idxs: &[usize], c: &Bounds, y: f32, dom: f32) -> bool {
+        let beside = |l: &Bounds| l.x1() <= c.x + 1.0 || l.x >= c.x1() - 1.0;
+        idxs.iter().any(|&i| {
+            let a = &self.lines[i].b;
+            if !beside(a) || a.y1() > y + 0.5 {
+                return false;
+            }
+            !ends_terminal(&self.lines[i].text) && idxs.iter().any(|&j| {
+                let b = &self.lines[j].b;
+                starts_lowercase(&self.lines[j].text)
+                    && beside(b)
+                    && b.y >= y - 0.5
+                    && b.y - a.y1() < 0.5 * dom
+                    && b.x < a.x1()
+                    && a.x < b.x1()
+            })
+        })
     }
 
     fn partition(&self, idxs: &[usize], plan: &Plan, min_extent: f32) -> Vec<Vec<usize>> {
@@ -326,7 +435,12 @@ impl<'a> Ctx<'a> {
         splits.sort_by(|a, b| a.total_cmp(b));
         let mut groups: Vec<Vec<usize>> = vec![Vec::new(); splits.len() + 1];
         for &i in idxs {
-            let c = mid(&self.lines[i].b, plan.axis);
+            let mut c = mid(&self.lines[i].b, plan.axis);
+            if plan.kind == "per-row-side" {
+                if let Some(right) = self.side_of_crossing(idxs, i, splits[0], plan.strength * 2.0) {
+                    c = if right { splits[0] } else { splits[0] - 1.0 };
+                }
+            }
             let k = splits.iter().filter(|&&s| c >= s).count();
             groups[k].push(i);
         }
@@ -478,7 +592,7 @@ impl<'a> Ctx<'a> {
         let bounds = self.bbox(&idxs);
         let text = rows
             .iter()
-            .map(|r| r.iter().map(|&i| self.lines[i].text.as_str()).collect::<Vec<_>>().join(" "))
+            .map(|r| crate::text::join_words(r.iter().map(|&i| self.lines[i].text.as_str())))
             .collect::<Vec<_>>()
             .join("\n");
         let formatting = leaf_formatting(self.lines, &rows, &bounds);

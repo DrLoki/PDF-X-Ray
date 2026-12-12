@@ -12,6 +12,7 @@
 //! - [`metrics`]: character / word error rates used by the OCR snapshots.
 
 pub mod classify;
+pub mod deskew;
 pub mod metrics;
 pub mod models;
 pub mod paddle;
@@ -63,13 +64,13 @@ pub trait OcrEngine: Send + Sync {
     fn recognize(&self, img: &RgbImage) -> Result<OcrPage, String>;
 }
 
-/// Load the default engine from a model folder (see [`models`]).
-pub fn load_engine(dir: &std::path::Path) -> Result<paddle::PaddleOcr, String> {
-    let st = models::status(dir);
+/// Load the engine of a model set from its folder (see [`models`]).
+pub fn load_engine(dir: &std::path::Path, set: &models::ModelSet) -> Result<paddle::PaddleOcr, String> {
+    let st = models::status(dir, set);
     if !st.installed {
-        return Err(format!("modelli OCR non installati in {}", st.dir));
+        return Err(format!("modelli OCR ({}) non installati in {}", set.label, st.dir));
     }
-    paddle::PaddleOcr::load(&models::det_path(dir), &models::rec_path(dir), &models::dict_path(dir))
+    paddle::PaddleOcr::load(set.id, &models::det_path(dir, set), &models::rec_path(dir, set), &models::dict_path(dir, set))
 }
 
 /// Lines whose recognition confidence is below this are dropped.
@@ -99,25 +100,28 @@ const MAX_THICKNESS_PER_PITCH: f32 = 1.6;
 /// thinnest line) and get the group's median thickness, centred on the
 /// line: one size per group, as in a text layer.
 pub fn to_text_elements(page: &OcrPage, scale: f32) -> Vec<TextElement> {
+    let lines = join_contents_rows(&page.lines);
     let s = if scale > 0.0 { 1.0 / scale } else { 1.0 };
     let pt = |b: &Bounds| Bounds { x: b.x * s, y: b.y * s, w: b.w * s, h: b.h * s };
-    let thickness: Vec<f32> = page.lines.iter().map(|l| if l.rot == 0 { l.bounds.h } else { l.bounds.w }).collect();
-    let weights: Vec<usize> = page.lines.iter().map(|l| l.text.chars().count()).collect();
+    let thickness: Vec<f32> = lines.iter().map(|l| if l.rot == 0 { l.bounds.h } else { l.bounds.w }).collect();
+    let weights: Vec<usize> = lines.iter().map(|l| l.text.chars().count()).collect();
     let norm = size_groups(&thickness, &weights);
-    let pitch: Vec<f32> = page
-        .lines
+    // distance to the nearest neighbouring line: above / below for
+    // horizontal lines, left / right for vertical columns (Japanese)
+    let pitch: Vec<f32> = lines
         .iter()
         .map(|a| {
-            page.lines
+            lines
                 .iter()
-                .filter(|b| a.rot == 0 && b.rot == 0 && !std::ptr::eq(*b, a) && a.bounds.h_overlap(&b.bounds) > 0.0)
-                .map(|b| (a.bounds.cy() - b.bounds.cy()).abs())
+                .filter(|b| !std::ptr::eq(*b, a) && (a.rot == 0) == (b.rot == 0))
+                .filter(|b| if a.rot == 0 { a.bounds.h_overlap(&b.bounds) > 0.0 } else { a.bounds.v_overlap(&b.bounds) > 0.0 })
+                .map(|b| if a.rot == 0 { (a.bounds.cy() - b.bounds.cy()).abs() } else { (a.bounds.cx() - b.bounds.cx()).abs() })
                 .filter(|d| *d > 0.0)
                 .fold(f32::INFINITY, f32::min)
         })
         .collect();
     let mut out = Vec::new();
-    for (li, line) in page.lines.iter().enumerate() {
+    for (li, line) in lines.iter().enumerate() {
         let fs = norm[li] * s / BOX_HEIGHT_PER_EM;
         // tightly leaded lettering (comics): detected boxes are taller than
         // the line pitch; keep neighbouring lines apart (less than half
@@ -164,6 +168,149 @@ pub fn to_text_elements(page: &OcrPage, scale: f32) -> Vec<TextElement> {
         }
     }
     out
+}
+
+/// Leader put between an entry and its page number when a contents row is
+/// rebuilt (see [`join_contents_rows`]); [`crate::text::has_leader`] sees it.
+const CONTENTS_LEADER: &str = "..........";
+
+/// Rows rebuilt with an explicit leader needed before a page is taken for a
+/// contents page.
+const MIN_CONTENTS_ROWS: usize = 3;
+
+/// Characters a dot leader is read as.
+fn is_leader_char(c: char) -> bool {
+    matches!(c, '.' | '…' | '•' | '·' | ':' | '‥')
+}
+
+/// A page reference: "12", "6-7", "24-30", "6, 9, 15", "xii".
+fn is_page_ref(t: &str) -> bool {
+    let t = t.trim();
+    if t.is_empty() || t.chars().count() > 24 {
+        return false;
+    }
+    t.split([',', ' ']).filter(|w| !w.is_empty()).all(|w| {
+        let digits = w.split(['-', '–']).all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        let roman = w.len() <= 5 && w.chars().all(|c| matches!(c, 'i' | 'v' | 'x'));
+        digits || roman
+    })
+}
+
+/// A piece that is only a page reference, maybe after (part of) its leader:
+/// ".107", "..16", "…. 129", "108". Returns the leader characters and the
+/// reference.
+fn split_ref(t: &str) -> Option<(usize, &str)> {
+    let t = t.trim();
+    let r = t.trim_start_matches(|c: char| is_leader_char(c) || c.is_whitespace());
+    let lead = t[..t.len() - r.len()].chars().filter(|&c| is_leader_char(c)).count();
+    is_page_ref(r).then_some((lead, r))
+}
+
+/// An entry, its leader and its page number recognised as one line:
+/// "Climate (box) . .……….. 26". Returns the entry and the reference.
+fn split_entry(t: &str) -> Option<(&str, &str)> {
+    let t = t.trim();
+    let k = t.rfind(is_leader_char)?;
+    let r = t[k..].trim_start_matches(is_leader_char).trim();
+    if !is_page_ref(r) {
+        return None;
+    }
+    let title = t[..k].trim_end_matches(|c: char| is_leader_char(c) || c.is_whitespace());
+    let kend = k + t[k..].chars().next().map_or(1, char::len_utf8);
+    let lead = t[title.len()..kend].chars().filter(|&c| is_leader_char(c)).count();
+    (lead >= 2 && title.chars().any(char::is_alphabetic)).then_some((title, r))
+}
+
+/// Leader dots the detector boxed apart, or noise of the same size.
+fn is_fragment(l: &OcrLine, row_h: f32) -> bool {
+    l.bounds.h < 0.5 * row_h || l.text.chars().all(|c| is_leader_char(c) || c.is_whitespace())
+}
+
+/// Contents pages: the detector finds the entry, the page number and (some
+/// of) the dots of the leader as separate lines, often with a wide gap
+/// between them, so the layout would set the page numbers apart as a column
+/// of their own. On a page with at least [`MIN_CONTENTS_ROWS`] rows whose
+/// number keeps a piece of its leader (".107", "…. 22", or the whole entry
+/// in one line), each page number is joined to the nearest entry at its left
+/// on the same row, with a regular leader ([`CONTENTS_LEADER`]) in place of
+/// what was recognised of it; the leader fragments in between are dropped.
+/// Other pages are left alone.
+fn join_contents_rows(lines: &[OcrLine]) -> Vec<OcrLine> {
+    let same_row = |a: &Bounds, b: &Bounds| a.v_overlap(b) >= 0.5 * a.h.min(b.h);
+    let refs: Vec<Option<(usize, &str)>> =
+        lines.iter().map(|l| if l.rot == 0 && l.text.chars().any(|c| c.is_ascii_digit() || c.is_alphabetic()) { split_ref(&l.text) } else { None }).collect();
+    // (entry, page number), number by number from the left
+    let mut order: Vec<usize> = (0..lines.len()).filter(|&i| refs[i].is_some()).collect();
+    order.sort_by(|&a, &b| lines[a].bounds.x.total_cmp(&lines[b].bounds.x));
+    let mut entry_of = vec![None; lines.len()];
+    let mut taken = vec![false; lines.len()];
+    let mut explicit = 0;
+    for &r in &order {
+        let rb = &lines[r].bounds;
+        let left = (0..lines.len())
+            .filter(|&j| j != r && lines[j].rot == 0 && !taken[j])
+            .filter(|&j| lines[j].bounds.x1() <= rb.x + 0.5 * rb.h && lines[j].bounds.x < rb.x)
+            .filter(|&j| same_row(&lines[j].bounds, rb) && !is_fragment(&lines[j], rb.h))
+            .max_by(|&a, &b| lines[a].bounds.x1().total_cmp(&lines[b].bounds.x1()));
+        let Some(e) = left else { continue };
+        if refs[e].is_some() || !lines[e].text.chars().any(char::is_alphabetic) {
+            continue;
+        }
+        // the gap crosses another column (a running footer and the folio)
+        let eb = &lines[e].bounds;
+        let crosses = lines.iter().enumerate().any(|(f, l)| {
+            f != e && f != r && refs[f].is_none() && !is_fragment(l, rb.h) && !same_row(&l.bounds, rb)
+                && l.bounds.x >= eb.x1() && l.bounds.x1() <= rb.x && (l.bounds.cy() - rb.cy()).abs() < 3.0 * rb.h
+        });
+        if crosses {
+            continue;
+        }
+        let trail = lines[e].text.trim_end().chars().rev().take_while(|&c| is_leader_char(c) || c == ' ').filter(|&c| is_leader_char(c)).count();
+        if refs[r].unwrap().0 + trail > 0 {
+            explicit += 1;
+        }
+        taken[e] = true;
+        entry_of[r] = Some(e);
+    }
+    let whole: Vec<Option<(&str, &str)>> = lines.iter().map(|l| if l.rot == 0 { split_entry(&l.text) } else { None }).collect();
+    explicit += whole.iter().filter(|w| w.is_some()).count();
+    if explicit < MIN_CONTENTS_ROWS {
+        return lines.to_vec();
+    }
+    let mut drop = vec![false; lines.len()];
+    let mut out: Vec<Option<OcrLine>> = lines.iter().cloned().map(Some).collect();
+    for r in 0..lines.len() {
+        let Some(e) = entry_of[r] else { continue };
+        let (eb, rb) = (&lines[e].bounds, &lines[r].bounds);
+        let title = lines[e].text.trim_end_matches(|c: char| is_leader_char(c) || c.is_whitespace());
+        let bounds = eb.union(rb);
+        for (f, l) in lines.iter().enumerate() {
+            let fb = &l.bounds;
+            if f != e && f != r && l.rot == 0 && refs[f].is_none() && is_fragment(l, eb.h.min(rb.h))
+                && fb.cy() >= bounds.y && fb.cy() <= bounds.y1() && fb.x >= eb.x1() - 0.5 * eb.h && fb.x1() <= rb.x + 0.5 * rb.h
+            {
+                drop[f] = true;
+            }
+        }
+        out[e] = Some(OcrLine {
+            bounds,
+            text: format!("{title} {CONTENTS_LEADER} {}", refs[r].unwrap().1),
+            conf: lines[e].conf.min(lines[r].conf),
+            det_score: lines[e].det_score.min(lines[r].det_score),
+            rot: 0,
+            words: Vec::new(),
+        });
+        drop[r] = true;
+    }
+    for (i, w) in whole.iter().enumerate() {
+        if let (Some((title, r)), Some(l)) = (w, out[i].as_mut()) {
+            if entry_of.iter().all(|&e| e != Some(i)) {
+                l.text = format!("{title} {CONTENTS_LEADER} {r}");
+                l.words.clear();
+            }
+        }
+    }
+    out.into_iter().enumerate().filter(|(i, _)| !drop[*i]).filter_map(|(_, l)| l).collect()
 }
 
 /// Thickness of the size group of each line. Groups are found around modes:
@@ -258,5 +405,52 @@ mod tests {
         assert!((els[1].x - 200.0).abs() < 0.01);
         assert!((els[0].font_size - 40.0 / 2.0 / BOX_HEIGHT_PER_EM).abs() < 0.01);
         assert_eq!(els[0].source.as_deref(), Some("ocr"));
+    }
+
+    fn line(text: &str, x: f32, y: f32, w: f32, h: f32) -> OcrLine {
+        OcrLine { bounds: Bounds { x, y, w, h }, text: text.into(), conf: 0.95, det_score: 0.9, rot: 0, words: vec![] }
+    }
+
+    #[test]
+    fn contents_rows_join_entry_and_page_number() {
+        let lines = vec![
+            line("Timeline (box)", 100.0, 635.0, 179.0, 38.0),
+            line(".14", 645.0, 639.0, 46.0, 36.0),
+            line("Transport..", 99.0, 712.0, 145.0, 34.0),
+            line("..16", 623.0, 713.0, 69.0, 34.0),
+            line("Political and Social Life", 100.0, 857.0, 277.0, 35.0),
+            line("....", 547.0, 871.0, 57.0, 18.0),
+            line("...22", 621.0, 857.0, 70.0, 37.0),
+            line("1920's Occupations (box) . .……….. 26", 97.0, 923.0, 600.0, 49.0),
+            line("Santa Monica", 768.0, 599.0, 168.0, 37.0),
+            line("111", 1299.0, 603.0, 50.0, 32.0),
+            // running footer and folio: the gap crosses the right column
+            line("Tijuana", 767.0, 1960.0, 101.0, 39.0),
+            line("CONTENTS", 54.0, 2002.0, 164.0, 52.0),
+            line("3", 1325.0, 1989.0, 33.0, 47.0),
+        ];
+        let out: Vec<String> = join_contents_rows(&lines).into_iter().map(|l| l.text).collect();
+        for want in [
+            "Timeline (box) .......... 14",
+            "Transport .......... 16",
+            "Political and Social Life .......... 22",
+            "1920's Occupations (box) .......... 26",
+            "Santa Monica .......... 111",
+            "CONTENTS",
+            "3",
+        ] {
+            assert!(out.iter().any(|t| t == want), "{want:?} not in {out:?}");
+        }
+        assert!(!out.iter().any(|t| t == "...."), "{out:?}");
+        assert!(out.iter().all(|t| !t.contains("...........")));
+        assert!(out.iter().filter(|t| crate::text::has_leader(t)).count() == 5);
+    }
+
+    #[test]
+    fn numbers_beside_text_are_left_alone_off_contents_pages() {
+        // a table row and a caption with a figure: no leaders anywhere
+        let lines = vec![line("STR", 100.0, 100.0, 60.0, 30.0), line("65", 400.0, 100.0, 40.0, 30.0), line("Figure", 100.0, 200.0, 90.0, 30.0), line("12", 400.0, 200.0, 30.0, 30.0)];
+        let out = join_contents_rows(&lines);
+        assert_eq!(out.len(), 4);
     }
 }

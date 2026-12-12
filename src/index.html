@@ -81,9 +81,11 @@
           <div class="toolbar-group">
             <button id="btn-open-file" class="btn primary-btn">
               <svg class="btn-icon" viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
-              Apri PDF
+              Apri
             </button>
-            <input type="file" id="file-selector" accept="application/pdf" style="display: none;" />
+            <button id="btn-open-folder" class="btn secondary-btn" title="Apri una cartella di immagini di pagina (fumetto, manga, scansioni)">Cartella</button>
+            <input type="file" id="file-selector" multiple accept="application/pdf,.pdf,.cbz,.zip,application/vnd.comicbook+zip,image/*" style="display: none;" title="PDF, CBZ o immagini di pagina" />
+            <input type="file" id="folder-selector" webkitdirectory multiple style="display: none;" />
           </div>
 
           <div class="toolbar-divider"></div>
@@ -140,6 +142,11 @@
               <span class="checkmark"></span>
               Flow
             </label>
+            <label class="checkbox-container" title="Effetto radiografia sulla pagina (colori invertiti). Togli la spunta per vedere la pagina com'è">
+              <input type="checkbox" id="chk-xray" checked />
+              <span class="checkmark"></span>
+              Raggi X
+            </label>
           </div>
 
           <div class="toolbar-divider"></div>
@@ -151,6 +158,28 @@
               <span class="checkmark"></span>
               Traduzione
             </label>
+            <select id="select-tr-lang" class="styled-select compact-select" title="Lingua della traduzione automatica">
+              <option value="it" selected>Italiano</option>
+              <option value="en">English</option>
+              <option value="fr">Français</option>
+              <option value="de">Deutsch</option>
+              <option value="es">Español</option>
+              <option value="pt">Português</option>
+              <option value="pt-BR">Português (Brasil)</option>
+              <option value="nl">Nederlands</option>
+              <option value="pl">Polski</option>
+              <option value="ru">Русский</option>
+              <option value="ja">日本語</option>
+              <option value="zh-CN">中文 (简体)</option>
+              <option value="ko">한국어</option>
+            </select>
+            <select id="select-tr-font" class="styled-select compact-select" title="Carattere della traduzione: un carattere stretto (es. Arial Narrow) fa entrare le traduzioni più lunghe senza rimpicciolirle">
+              <option value="auto" selected>Carattere: come l'originale</option>
+              <option value="custom">Altro carattere…</option>
+            </select>
+            <input id="input-tr-font" class="compact-input" type="text" list="tr-font-list" placeholder="Nome del carattere" title="Nome del carattere installato (es. Roboto Condensed)" hidden />
+            <datalist id="tr-font-list"></datalist>
+            <button id="btn-translate" class="btn primary-btn compact" title="Traduci la pagina con Google Translate (modalità free di GianoReader: il testo dei paragrafi viene inviato a Google). Poi traduce anche le pagine che apri">Traduci</button>
             <button id="btn-pseudo" class="btn secondary-btn compact" title="Pseudo-traduzione (+30% di lunghezza) per collaudare re-flow e adattamento">Pseudo</button>
             <button id="btn-import-tr" class="btn secondary-btn compact" title="Importa traduzioni (JSON: {id: testo} oppure il file delle unità compilato)">Importa</button>
             <input type="file" id="tr-file-selector" accept="application/json,.json" style="display: none;" />
@@ -294,6 +323,19 @@
             </div>
             <div class="control-item">
               <div class="control-label">
+                <span>Lingua OCR</span>
+                <span class="control-val" id="ocr-lang-val">—</span>
+              </div>
+              <select id="select-ocr-lang" class="styled-select" title="Modello di riconoscimento: in automatico giapponese, cinese o coreano quando nome del file, titolo o ComicInfo lo indicano">
+                <option value="auto" selected>Automatica</option>
+                <option value="latin">Alfabeto latino (EN, IT, FR, DE, ES…)</option>
+                <option value="ja">Giapponese (verticale e orizzontale)</option>
+                <option value="zh">Cinese semplificato (anche tradizionale)</option>
+                <option value="ko">Coreano</option>
+              </select>
+            </div>
+            <div class="control-item">
+              <div class="control-label">
                 <span>Questa pagina</span>
                 <span class="control-val" id="ocr-page-kind">—</span>
               </div>
@@ -365,19 +407,11 @@
     <dialog id="snapshot-dialog" class="snapshot-dialog">
       <form method="dialog" id="snapshot-form">
         <h3>📸 Snapshot della pagina <span id="snap-page"></span></h3>
-        <p class="snap-help">Salva i dati estratti della pagina (e delle vicine), le impostazioni correnti e i risultati con le
-          soglie manuali e automatiche, con la diagnostica dei tagli. Gli snapshot con un riferimento servono a misurare e
-          tarare le soglie automatiche (<code>cli_analyze --eval</code>).</p>
+        <p class="snap-help">Salva i dati estratti della pagina (e delle vicine), le impostazioni correnti, i risultati con le
+          soglie manuali e automatiche (con la diagnostica dei tagli) e, se c'è, la traduzione della pagina.</p>
         <div id="snap-settings" class="snap-settings"></div>
-        <fieldset class="snap-verdict">
-          <legend>Giudizio</legend>
-          <label><input type="radio" name="verdict" value="manual-better" checked /> Le impostazioni attuali (manuali) funzionano meglio delle automatiche</label>
-          <label><input type="radio" name="verdict" value="auto-better" /> Le soglie automatiche funzionano meglio delle attuali</label>
-          <label><input type="radio" name="verdict" value="reference" /> Il risultato attuale è corretto (riferimento)</label>
-          <label><input type="radio" name="verdict" value="both-wrong" /> Entrambi sbagliati (descrivi nella nota)</label>
-        </fieldset>
         <label class="snap-note-label" for="snap-note">Nota: cosa è sbagliato, cosa ti aspetti</label>
-        <textarea id="snap-note" rows="4" placeholder="es. con le soglie automatiche le due colonne restano unite in un solo blocco dopo l'elenco numerato"></textarea>
+        <textarea id="snap-note" rows="5" placeholder="es. il titolo e la prima voce dell'indice finiscono nello stesso blocco; la traduzione va a capo a metà voce"></textarea>
         <fieldset class="snap-verdict" id="snap-ocr" hidden>
           <legend>OCR: testo di riferimento</legend>
           <p class="snap-help">Lo snapshot include l'immagine passata all'OCR, così <code>cli_analyze --eval-ocr</code> può
@@ -388,10 +422,26 @@
           <label><input type="radio" name="ocrref" value="none" /> Non valutare l'OCR di questa pagina</label>
           <textarea id="snap-ocr-text" rows="10" spellcheck="false"></textarea>
         </fieldset>
-        <label class="checkbox-container small"><input type="checkbox" id="snap-png" checked /><span class="checkmark"></span>Includi immagine della vista (PNG)</label>
+        <label class="checkbox-container small"><input type="checkbox" id="snap-png" checked /><span class="checkmark"></span>Includi le immagini della vista (PNG: blocchi e, se c'è, traduzione)</label>
         <div class="snap-buttons">
           <button value="cancel" class="btn secondary-btn" formnovalidate>Annulla</button>
           <button value="save" id="snap-save" class="btn primary-btn">Salva snapshot</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="ocr-layer-dialog" class="snapshot-dialog">
+      <form method="dialog">
+        <h3>🔤 Strato OCR già presente</h3>
+        <p class="snap-help" id="ocr-layer-why"></p>
+        <p class="snap-help">Lo strato si può usare così com'è, ma spesso contiene errori: parole lette male, puntini degli indici
+          scambiati per lettere, dimensioni del testo irregolari che spezzano i paragrafi.</p>
+        <p class="snap-help">Per migliorare la resa serve un'ulteriore elaborazione con <strong>PaddleOCR</strong>: le pagine vengono
+          riconosciute di nuovo, sul computer, a partire dalla pagina corrente mentre leggi. Si può cambiare scelta da
+          <em>Testo del documento</em> e <em>Questa pagina</em>.</p>
+        <div class="snap-buttons">
+          <button value="layer" class="btn secondary-btn" formnovalidate>Usa lo strato esistente</button>
+          <button value="ocr" class="btn primary-btn">Rielabora con PaddleOCR</button>
         </div>
       </form>
     </dialog>

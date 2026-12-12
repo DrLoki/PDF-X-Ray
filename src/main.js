@@ -1,7 +1,8 @@
 import * as pdfjsLib from './assets/pdfjs/pdf.min.mjs';
 import { extractPage } from './extract.js';
 import { serializeLayoutTree, serializeUnits, serializeParagraphsText, parseTranslations } from './export.js';
-import { pseudoTranslate, renderTranslationLayer } from './translate.js';
+import { pseudoTranslate, renderTranslationLayer, TRANSLATION_FONTS, setTranslationFont, translationFont, customFontFamily, fontInstalled } from './translate.js';
+import { ImageDocument, zipSource, filesSource, looksLikeZip, isImageName } from './imagedoc.js';
 import { rasterizePage, recognizeCanvas, formatBytes, ocrSummary, LOW_CONF, OCR_DPI } from './ocr.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = './assets/pdfjs/pdf.worker.min.mjs';
@@ -50,12 +51,15 @@ const state = {
 
   pageData: new Map(),       // pageNum → PageInput sent to Rust (PDF points)
   textLayer: new Map(),      // pageNum → PageInput as extracted from the PDF (text layer)
-  pageKinds: new Map(),      // pageNum → { kind: 'text'|'scan', chars, imageCover, reason }
+  pageKinds: new Map(),      // pageNum → { kind: 'text'|'scan'|'ocr-layer', chars, imageCover, reason }
+  ocrLayerChoice: null,      // scans with a Tesseract text layer: 'ocr' (recognise again) | 'layer' | null (not asked yet)
   ocrResults: new Map(),     // pageNum → { page, items, scale, dpi } from `ocr_page`
   pageModes: new Map(),      // pageNum → 'text'|'ocr' (overrides the document mode)
   ocrDeclined: false,        // the user refused the model download in this session
+  docLangHint: null,         // 'ja' | 'zh' | 'ko' when file name, title or ComicInfo say so
   ocrFailed: new Set(),      // pages whose OCR failed (not retried by the background queue)
   ocrWorker: null,           // load token of the running background OCR queue, or null
+  ocrInFlight: new Set(),    // pages being recognised right now
   ocrStats: { done: 0, t0: 0, lastAnalysis: 0 },
   analysisSeq: 0,            // only the latest analysis result is applied
   extractionDone: false,
@@ -68,6 +72,10 @@ const state = {
   hoveredBlockId: null,
 
   translations: new Map(),   // paragraph id → translated text
+  translationSource: null,   // 'pseudo' | 'import' | 'google'
+  mtCache: new Map(),        // `${lang}\u0000${paragraph text}` → machine translation
+  autoTranslate: false,      // machine-translate every page shown (after "Traduci")
+  translating: false,
   pieces: new Map(),         // paragraph id → [text per segment]
 
   thresholdY: 10,
@@ -151,11 +159,11 @@ function syncAutoSliders() {
 
 function cacheElements() {
   const ids = {
-    btnOpen: 'btn-open-file', fileSelector: 'file-selector', btnPrev: 'btn-prev-page', btnNext: 'btn-next-page',
+    btnOpen: 'btn-open-file', fileSelector: 'file-selector', btnOpenFolder: 'btn-open-folder', folderSelector: 'folder-selector', btnPrev: 'btn-prev-page', btnNext: 'btn-next-page',
     inputPageNum: 'input-page-num', txtPageTotal: 'txt-page-total', btnZoomIn: 'btn-zoom-in', btnZoomOut: 'btn-zoom-out',
     txtZoomPercent: 'txt-zoom-percent', chkShowChars: 'chk-show-chars', chkShowBlocks: 'chk-show-blocks',
     chkShowProjections: 'chk-show-projections', chkShowFlow: 'chk-show-flow', chkShowTranslation: 'chk-show-translation',
-    btnPseudo: 'btn-pseudo', btnImportTr: 'btn-import-tr', trFileSelector: 'tr-file-selector', analysisStatus: 'analysis-status',
+    btnPseudo: 'btn-pseudo', btnImportTr: 'btn-import-tr', btnTranslate: 'btn-translate', selectTrLang: 'select-tr-lang', selectTrFont: 'select-tr-font', inputTrFont: 'input-tr-font', trFontList: 'tr-font-list', chkXray: 'chk-xray', trFileSelector: 'tr-file-selector', analysisStatus: 'analysis-status',
     chkAutoGutter: 'chk-auto-gutter', selectAutoStrategy: 'select-auto-strategy', chkUseTags: 'chk-use-tags', chkStitch: 'chk-stitch',
     pdfCanvas: 'pdf-canvas', overlayCanvas: 'overlay-canvas', translationLayer: 'translation-layer',
     canvasContainer: 'canvas-container', spinner: 'loading-spinner',
@@ -171,10 +179,11 @@ function cacheElements() {
     progressEta: 'progress-eta', progressBar: 'progress-bar',
     btnSnapshot: 'btn-snapshot', snapshotDialog: 'snapshot-dialog', snapPage: 'snap-page', snapSettings: 'snap-settings',
     snapNote: 'snap-note', snapPng: 'snap-png', autoHint: 'auto-hint',
-    selectOcrDoc: 'select-ocr-doc', selectOcrPage: 'select-ocr-page', ocrPageKind: 'ocr-page-kind', ocrHint: 'ocr-hint', selectComicDir: 'select-comic-dir',
+    selectOcrDoc: 'select-ocr-doc', selectOcrPage: 'select-ocr-page', ocrPageKind: 'ocr-page-kind', ocrHint: 'ocr-hint', selectComicDir: 'select-comic-dir', selectOcrLang: 'select-ocr-lang', ocrLangVal: 'ocr-lang-val',
     ocrModelsDialog: 'ocr-models-dialog', ocrModelsWhy: 'ocr-models-why', ocrModelsFiles: 'ocr-models-files',
     ocrModelsWhere: 'ocr-models-where', snapOcr: 'snap-ocr', snapOcrText: 'snap-ocr-text',
     snapOcrTextLayerLabel: 'snap-ocr-textlayer-label',
+    ocrLayerDialog: 'ocr-layer-dialog', ocrLayerWhy: 'ocr-layer-why',
   };
   for (const [k, id] of Object.entries(ids)) el[k] = document.getElementById(id);
 }
@@ -182,7 +191,9 @@ function cacheElements() {
 
 function registerEvents() {
   el.btnOpen.addEventListener('click', () => el.fileSelector.click());
-  el.fileSelector.addEventListener('change', (e) => e.target.files?.[0] && loadPDFFile(e.target.files[0]));
+  el.fileSelector.addEventListener('change', (e) => { const f = [...(e.target.files || [])]; e.target.value = ''; if (f.length) openFiles(f); });
+  el.btnOpenFolder.addEventListener('click', () => el.folderSelector.click());
+  el.folderSelector.addEventListener('change', (e) => { const f = [...(e.target.files || [])]; e.target.value = ''; if (f.length) openFiles(f, true); });
 
   el.btnPrev.addEventListener('click', () => gotoPage(state.pageNum - 1));
   el.btnNext.addEventListener('click', () => gotoPage(state.pageNum + 1));
@@ -225,6 +236,17 @@ function registerEvents() {
     applyTextSources();
   });
   el.selectComicDir.addEventListener('change', runAnalysis);
+  el.selectOcrLang.addEventListener('change', () => {
+    // another model: the pages are recognised again
+    const lang = ocrLang();
+    for (const [p, r] of state.ocrResults) if (r.lang !== lang) state.ocrResults.delete(p);
+    state.ocrFailed.clear();
+    state.ocrDeclined = false;
+    if (lang === 'ja') el.selectComicDir.value = 'rtl';
+    else if (lang === 'ko' || lang === 'zh') el.selectComicDir.value = 'ltr';
+    refreshOcrLang();
+    applyTextSources();
+  });
   el.snapOcrText.addEventListener('input', () => {
     el.snapshotDialog.querySelector('input[name="ocrref"][value="user"]').checked = true;
   });
@@ -234,6 +256,24 @@ function registerEvents() {
   });
 
   el.btnPseudo.addEventListener('click', applyPseudoTranslation);
+  el.btnTranslate.addEventListener('click', () => { state.autoTranslate = true; machineTranslatePage(state.pageNum, true); });
+  el.selectTrLang.addEventListener('change', () => {
+    try { localStorage.setItem('trLang', el.selectTrLang.value); } catch {}
+    if (state.translationSource === 'google') {
+      applyMachineTranslations();
+      recomputePieces().then(() => { renderParagraphList(); refreshTranslationLayer(); });
+      if (state.autoTranslate) machineTranslatePage(state.pageNum);
+    }
+  });
+  try { const l = localStorage.getItem('trLang'); if (l && [...el.selectTrLang.options].some(o => o.value === l)) el.selectTrLang.value = l; } catch {}
+  setupTranslationFont();
+  const applyXray = () => {
+    document.body.classList.toggle('no-xray', !el.chkXray.checked);
+    try { localStorage.setItem('xray', el.chkXray.checked ? '1' : '0'); } catch {}
+  };
+  try { if (localStorage.getItem('xray') === '0') el.chkXray.checked = false; } catch {}
+  el.chkXray.addEventListener('change', applyXray);
+  applyXray();
   el.btnImportTr.addEventListener('click', () => el.trFileSelector.click());
   el.trFileSelector.addEventListener('change', importTranslations);
 
@@ -390,46 +430,131 @@ function setupDragAndDrop() {
   const ws = document.getElementById('document-workspace');
   ws.addEventListener('dragover', (e) => { e.preventDefault(); ws.classList.add('drag-over'); });
   ws.addEventListener('dragleave', () => ws.classList.remove('drag-over'));
-  ws.addEventListener('drop', (e) => {
+  ws.addEventListener('drop', async (e) => {
     e.preventDefault();
     ws.classList.remove('drag-over');
-    const file = e.dataTransfer.files?.[0];
-    if (file && (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'))) loadPDFFile(file);
+    // a dropped folder: its files, read through the entries API
+    const entries = [...(e.dataTransfer.items || [])].map(i => i.webkitGetAsEntry?.()).filter(Boolean);
+    if (entries.length === 1 && entries[0].isDirectory) {
+      const files = await readDroppedFolder(entries[0]);
+      if (files.length) openFiles(files, true);
+      return;
+    }
+    const files = [...(e.dataTransfer.files || [])];
+    if (files.length) openFiles(files);
   });
 }
 
-async function loadPDFFile(file) {
+/** Files of a dropped folder (recursive), with `webkitRelativePath`-like paths. */
+async function readDroppedFolder(dir) {
+  const out = [];
+  const walk = async (entry, path) => {
+    if (entry.isFile) {
+      const file = await new Promise((res, rej) => entry.file(res, rej));
+      // File.webkitRelativePath is read-only: keep the path alongside
+      out.push(Object.defineProperty(file, 'webkitRelativePath', { value: path + file.name }));
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+        if (!batch.length) break;
+        for (const child of batch) await walk(child, path + entry.name + '/');
+      }
+    }
+  };
+  const reader = dir.createReader();
+  for (;;) {
+    const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+    if (!batch.length) break;
+    for (const child of batch) await walk(child, dir.name + '/');
+  }
+  return out;
+}
+
+/**
+ * Open what the user picked or dropped: a PDF (pdf.js), a CBZ / zip, a
+ * folder or one or more image files (page images, `imagedoc.js`).
+ */
+async function openFiles(files, isFolder = false) {
+  if (!isFolder && files.length === 1) {
+    const f = files[0];
+    if (f.type === 'application/pdf' || /\.pdf$/i.test(f.name)) return loadDocument(f.name, () => openPdf(f));
+    if (/\.(cbz|zip)$/i.test(f.name) || await looksLikeZip(f)) return loadDocument(f.name, async (progress) => openImages(await zipSource(f), progress));
+  }
+  const images = files.filter(f => isImageName(f.webkitRelativePath || f.name));
+  if (!images.length) {
+    alert('Formato non supportato: apri un PDF, un CBZ, una cartella di immagini o delle immagini di pagina.');
+    return;
+  }
+  const src = await filesSource(files);
+  return loadDocument(src.name, (progress) => openImages(src, progress));
+}
+
+/** pdf.js document; `release` frees it when another document is opened. */
+async function openPdf(file) {
+  const data = await file.arrayBuffer();
+  // pdf.js 6: only the loading task can be destroyed (PDFDocumentProxy.destroy was removed)
+  const task = pdfjsLib.getDocument({ data, ...PDFJS_RESOURCES });
+  const doc = await task.promise;
+  return { doc, release: () => task.destroy() };
+}
+
+/** Document of page images (no conversion: pages are decoded when used). */
+async function openImages(source, progress) {
+  const doc = await ImageDocument.open(source, progress);
+  return { doc, release: () => doc.destroy() };
+}
+
+/**
+ * Open a document and analyse it. `open(progress)` returns { doc, release }:
+ * the new document is opened first, then the old one released, so a failed
+ * open keeps the current file.
+ */
+async function loadDocument(name, open) {
   const token = ++state.loadToken;
   showLoading(true);
   progressBegin();
   try {
-    const data = await file.arrayBuffer();
-    // pdf.js 6: only the loading task can be destroyed (PDFDocumentProxy.destroy was removed).
-    // Open the new document first, then release the old one, so a failed open keeps the current file.
-    const task = pdfjsLib.getDocument({ data, ...PDFJS_RESOURCES });
-    const doc = await task.promise;
-    if (token !== state.loadToken) { task.destroy(); return; }
-    const oldTask = state.loadingTask;
-    state.loadingTask = task;
+    const opened = await open((done, total) => {
+      paintProgress('Apertura', `pagina ${done}/${total}`, PHASE_WEIGHT.prepare * (done / total), '', false);
+    });
+    const doc = opened.doc;
+    if (token !== state.loadToken) { opened.release(); return; }
+    const old = state.loadingTask;
+    state.loadingTask = { destroy: opened.release };
     state.pdfDoc = doc;
-    if (oldTask) oldTask.destroy().catch(err => console.warn('Error releasing previous PDF:', err));
-    state.fileName = file.name;
+    if (old) Promise.resolve(old.destroy()).catch(err => console.warn('Error releasing previous document:', err));
+    state.fileName = name;
     state.totalPageCount = state.pdfDoc.numPages;
     state.pageNum = 1;
     state.pageData.clear();
     state.textLayer.clear();
     state.pageKinds.clear();
+    state.ocrLayerChoice = null;
     state.ocrResults.clear();
     state.pageModes.clear();
     state.ocrFailed.clear();
     state.ocrWorker = null;
+    state.docLangHint = await detectDocLanguage(name, doc);
     state.pageResults.clear();
     state.paraById.clear();
     state.doc = null;
     state.extractionDone = false;
     state.translations.clear();
+    state.translationSource = null;
+    state.autoTranslate = false;
     state.pieces.clear();
     state.selectedBlockId = state.selectedParaId = state.hoveredBlockId = null;
+
+    if (doc.isImageDocument) {
+      // manga declared right-to-left in ComicInfo.xml
+      if (doc.info?.rtl) el.selectComicDir.value = 'rtl';
+      if (doc.failed.size) setStatus(`${doc.failed.size} immagini non leggibili (${[...doc.failed.keys()].slice(0, 3).map(i => doc.source.pages[i].name).join(', ')}${doc.failed.size > 3 ? '…' : ''})`, 'warn');
+    }
+
+    // Japanese (manga): right-to-left unless ComicInfo says otherwise
+    if (ocrLang() === 'ja' && !(doc.isImageDocument && doc.info?.manga === false)) el.selectComicDir.value = 'rtl';
+    refreshOcrLang();
 
     el.txtPageTotal.textContent = state.totalPageCount;
     el.inputPageNum.value = 1;
@@ -477,6 +602,8 @@ async function extractDocument(token) {
   if (token !== state.loadToken) return;
   state.extractionDone = true;
   await classifyPages();
+  await askOcrLayer();
+  if (token !== state.loadToken) return;
   const ocrRan = await prepareTextSources(token);
   if (token !== state.loadToken) return;
   await runAnalysis(!ocrRan);
@@ -494,7 +621,9 @@ async function extractDocument(token) {
 function effectiveMode(p) {
   const mode = state.pageModes.get(p) || el.selectOcrDoc.value;
   if (mode !== 'auto') return mode;
-  if (state.pageKinds.get(p)?.kind !== 'scan') return 'text';
+  const kind = state.pageKinds.get(p)?.kind;
+  // a scan with a Tesseract layer is recognised again only if the user agreed
+  if (kind !== 'scan' && !(kind === 'ocr-layer' && state.ocrLayerChoice === 'ocr')) return 'text';
   return state.ocrResults.get(p)?.comic?.isComic ? 'comic' : 'ocr';
 }
 
@@ -518,6 +647,27 @@ async function classifyPages() {
   } catch (err) {
     console.warn('Page classification failed:', err);
   }
+}
+
+/**
+ * Scans that already carry a Tesseract text layer: ask once per document
+ * whether to recognise them again with PaddleOCR (automatic mode only).
+ */
+async function askOcrLayer() {
+  if (!isTauri() || state.ocrLayerChoice || el.selectOcrDoc.value !== 'auto') return;
+  const n = [...state.pageKinds.values()].filter(k => k.kind === 'ocr-layer').length;
+  if (!n) return;
+  el.ocrLayerWhy.textContent = n === state.totalPageCount
+    ? `Questo PDF è una scansione con uno strato di testo già riconosciuto da Tesseract (${n} ${n === 1 ? 'pagina' : 'pagine'}).`
+    : `${n} ${n === 1 ? 'pagina' : 'pagine'} di questo PDF ${n === 1 ? 'è una scansione' : 'sono scansioni'} con uno strato di testo già riconosciuto da Tesseract.`;
+  const answer = await new Promise((resolve) => {
+    el.ocrLayerDialog.addEventListener('close', () => resolve(el.ocrLayerDialog.returnValue), { once: true });
+    el.ocrLayerDialog.returnValue = '';
+    el.ocrLayerDialog.showModal();
+  });
+  state.ocrLayerChoice = answer === 'ocr' ? 'ocr' : 'layer';
+  // a new explicit choice asks for the models again
+  if (state.ocrLayerChoice === 'ocr') state.ocrDeclined = false;
 }
 
 /**
@@ -561,20 +711,30 @@ function ocrQueue() {
   const out = [];
   for (let k = 0; k < n; k++) {
     const p = ((state.pageNum - 1 + k) % n) + 1;
-    if (usesOcr(effectiveMode(p)) && !state.ocrResults.has(p) && !state.ocrFailed.has(p)) out.push(p);
+    if (usesOcr(effectiveMode(p)) && !state.ocrResults.has(p) && !state.ocrFailed.has(p) && !state.ocrInFlight.has(p)) out.push(p);
   }
   return out;
 }
 
 /** Rasterise and recognise one page; its input switches to the OCR text. */
 async function ocrOnePage(p, token) {
-  const total = state.ocrStats.done + ocrQueue().length;
+  state.ocrInFlight.add(p);
+  try {
+    return await ocrOnePageNow(p, token);
+  } finally {
+    state.ocrInFlight.delete(p);
+  }
+}
+
+async function ocrOnePageNow(p, token) {
+  const total = state.ocrStats.done + ocrQueue().length + state.ocrInFlight.size;
   progressOcr(state.ocrStats.done, total, p, state.ocrStats.t0);
   try {
     const raster = await rasterizePage(state.pdfDoc, p, OCR_DPI);
-    const res = await recognizeCanvas(window.__TAURI__.core.invoke, raster);
-    if (token !== state.loadToken) return false;
-    state.ocrResults.set(p, { ...res, dpi: raster.dpi });
+    const lang = ocrLang();
+    const res = await recognizeCanvas(window.__TAURI__.core.invoke, raster, lang);
+    if (token !== state.loadToken || lang !== ocrLang()) return false;
+    state.ocrResults.set(p, { ...res, dpi: raster.dpi, lang });
   } catch (err) {
     console.error('OCR failed on page ' + p, err);
     state.ocrFailed.add(p);
@@ -588,21 +748,30 @@ async function ocrOnePage(p, token) {
 }
 
 /**
- * Background OCR of the remaining pages. The queue is re-read after every
- * page, so moving to a page not recognised yet makes it the next one, and a
- * change of mode adds or removes pages. The layout is re-analysed when a
- * page near the one being read is done (and at least every 20 s), then once
- * more at the end.
+ * Pages recognised at the same time by the background OCR: the inference
+ * already spreads over the cores, but rasterising, transferring the pixels
+ * and the comic analysis leave them idle part of the time, so a second
+ * page overlaps with the first on CPUs with 8 threads or more (each page
+ * in flight holds its raster, ~64 MB at 300 DPI).
+ */
+const OCR_LANES = (navigator.hardwareConcurrency || 4) >= 8 ? 2 : 1;
+
+/**
+ * Background OCR of the remaining pages, `OCR_LANES` pages at a time. The
+ * queue is re-read after every page, so moving to a page not recognised yet
+ * makes it the next one, and a change of mode adds or removes pages. The
+ * layout is re-analysed when a page near the one being read is done (and at
+ * least every 20 s), then once more at the end.
  */
 async function ocrBackground(token) {
   if (state.ocrWorker === token) return; // already running: it reads the queue again after each page
   state.ocrWorker = token;
   if (!state.ocrStats.t0) state.ocrStats = { done: 0, t0: performance.now(), lastAnalysis: 0 };
-  try {
+  const lane = async () => {
     for (;;) {
       if (token !== state.loadToken) return;
       const p = ocrQueue()[0];
-      if (!p) break;
+      if (!p) return;
       const ok = await ocrOnePage(p, token);
       if (token !== state.loadToken) return;
       const near = p >= state.pageNum - 1 && p <= state.pageNum + 2;
@@ -611,6 +780,10 @@ async function ocrBackground(token) {
         await runAnalysis(false);
       }
     }
+  };
+  try {
+    await Promise.all(Array.from({ length: OCR_LANES }, lane));
+    if (token !== state.loadToken) return;
   } finally {
     if (state.ocrWorker === token) state.ocrWorker = null;
   }
@@ -629,6 +802,9 @@ async function applyTextSources() {
   refreshOcrControls();
   if (!state.pdfDoc || !state.extractionDone) return;
   const token = state.loadToken;
+  // back to automatic on a document opened in another mode: ask now
+  await askOcrLayer();
+  if (token !== state.loadToken) return;
   await prepareTextSources(token);
   if (token !== state.loadToken) return;
   await runAnalysis(false);
@@ -646,8 +822,66 @@ function progressOcr(done, total, pageNum, t0) {
 /** " · OCR k/N in corso" while the background queue runs. */
 function ocrStatusSuffix() {
   if (state.ocrWorker !== state.loadToken) return '';
-  const left = ocrQueue().length;
+  const left = ocrQueue().length + state.ocrInFlight.size;
   return left ? ` · OCR in corso: ${left} pagine in coda` : '';
+}
+
+const KANA_RE = /[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f]/;
+const HAN_RE = /[\u3400-\u4dbf\u4e00-\u9fff]/;
+const HANGUL_RE = /[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]/;
+
+/** Language code ('ja' | 'zh' | 'ko') of a language tag such as "ja-JP". */
+function ocrLangOfTag(tag) {
+  const t = String(tag || '').toLowerCase();
+  return t.startsWith('ja') ? 'ja' : t.startsWith('zh') ? 'zh' : t.startsWith('ko') ? 'ko' : null;
+}
+
+// Common characters written only in simplified Chinese (their Japanese and
+// traditional forms differ: 话/話, 说/説, 这/這…)
+const SIMPLIFIED_RE = /[这们个来说话时国过还没对发后会动长问门间见现让认关开头实点经样么吗东车马鸟鱼书买卖页题网电视龙风飞爱儿气战杀将师剑术灵魔帅帝闻传记录续卷册讲读写语诗]/;
+
+/**
+ * Script of a text: kana → Japanese, hangul → Korean; han alone → Chinese
+ * only with simplified-only characters, else Japanese (a title such as
+ * "第007話" has no kana; manga are the common case).
+ */
+function ocrLangOfText(s) {
+  s = String(s || '');
+  if (KANA_RE.test(s)) return 'ja';
+  if (HANGUL_RE.test(s)) return 'ko';
+  if (!HAN_RE.test(s)) return null;
+  return SIMPLIFIED_RE.test(s) ? 'zh' : 'ja';
+}
+
+/**
+ * The document's language when it is Japanese, Chinese or Korean: the
+ * LanguageISO of ComicInfo.xml or the PDF's Language, else the script of the
+ * title or of the file name. Scans have no text to look at.
+ */
+async function detectDocLanguage(name, doc) {
+  let tag = null, title = null;
+  if (doc.isImageDocument) {
+    tag = doc.info?.language;
+    title = doc.info?.title;
+  } else {
+    try {
+      const meta = await doc.getMetadata();
+      tag = meta?.info?.Language;
+      title = meta?.info?.Title;
+    } catch { /* no metadata */ }
+  }
+  if (tag) return ocrLangOfTag(tag);
+  return ocrLangOfText(title) || ocrLangOfText(name);
+}
+
+/** OCR model language: the user's choice, or the document's language. */
+function ocrLang() {
+  const v = el.selectOcrLang.value;
+  return v === 'auto' ? (state.docLangHint || 'latin') : v;
+}
+
+function refreshOcrLang() {
+  el.ocrLangVal.textContent = { ja: 'giapponese', zh: 'cinese', ko: 'coreano' }[ocrLang()] || 'latino';
 }
 
 /** Ask for the model download when the models are missing. Resolves to true when they are installed. */
@@ -655,7 +889,7 @@ async function ensureOcrModels(pages) {
   const invoke = window.__TAURI__.core.invoke;
   let status;
   try {
-    status = await invoke('ocr_models_status');
+    status = await invoke('ocr_models_status', { lang: ocrLang() });
   } catch (err) {
     setStatus('OCR non disponibile: ' + err, 'warn');
     return false;
@@ -663,7 +897,7 @@ async function ensureOcrModels(pages) {
   if (status.installed) return true;
   if (state.ocrDeclined) return false;
 
-  el.ocrModelsWhy.textContent = `${pages} ${pages === 1 ? 'pagina non ha' : 'pagine non hanno'} testo selezionabile e ${pages === 1 ? 'richiede' : 'richiedono'} l'OCR.`;
+  el.ocrModelsWhy.textContent = `${pages} ${pages === 1 ? 'pagina richiede' : 'pagine richiedono'} l'OCR · modello: ${status.label}.`;
   el.ocrModelsFiles.innerHTML = '';
   for (const f of status.files.filter(f => !f.present)) {
     const li = document.createElement('li');
@@ -689,7 +923,7 @@ async function ensureOcrModels(pages) {
       const { file, total, done } = e.payload;
       paintProgress('Download modelli OCR', `${file} · ${formatBytes(done)} / ${formatBytes(total)}`, total ? done / total : 0, '');
     });
-    await invoke('ocr_download_models');
+    await invoke('ocr_download_models', { lang: ocrLang() });
     setStatus('Modelli OCR installati.', 'ok');
     return true;
   } catch (err) {
@@ -713,7 +947,7 @@ function refreshOcrControls() {
   const res = state.ocrResults.get(p);
   const usingOcr = usesOcr(mode) && res && state.pageData.get(p)?.items === res.items;
   const comic = usingOcr && mode === 'comic';
-  el.ocrPageKind.textContent = !kind ? '—' : (kind.kind === 'scan' ? 'scansione' : 'testo') + (comic ? ' · fumetto' : usingOcr ? ' · OCR' : '');
+  el.ocrPageKind.textContent = !kind ? '—' : ({ scan: 'scansione', 'ocr-layer': 'scansione + strato Tesseract' }[kind.kind] || 'testo') + (comic ? ' · fumetto' : usingOcr ? ' · OCR' : '');
   if (!kind) { el.ocrHint.hidden = true; return; }
   let hint = `Classificazione: ${kind.reason}.`;
   if (usingOcr) {
@@ -807,8 +1041,12 @@ async function runAnalysis(fullRun = false) {
     const lost = s.inputChars - s.outputChars;
     setStatus(`${s.paragraphCount} paragrafi · ${s.stitchedJoins} cuciture · ${Math.round(performance.now() - t0)} ms` + (lost ? ` · ⚠ ${lost} caratteri persi` : '') + ocrStatusSuffix(), lost ? 'warn' : 'ok');
     if (!quiet) progressDone(pages.length, t0, `${s.pageCount} pagine · ${s.paragraphCount} paragrafi · ${s.stitchedJoins} cuciture`);
+    // machine translations follow the paragraph text: the ids change when the
+    // background OCR re-analyses the document
+    if (state.translationSource === 'google') applyMachineTranslations();
     await recomputePieces();
     refreshPageUI();
+    if (state.autoTranslate) machineTranslatePage(state.pageNum);
   } catch (err) {
     console.error('Analysis failed:', err);
     setStatus('Analisi fallita: ' + err, 'warn');
@@ -871,6 +1109,8 @@ async function renderPage(num) {
 
     refreshPageUI();
     loadTaggedPDFStructure();
+    // after "Traduci", every page shown is translated too
+    if (state.autoTranslate) machineTranslatePage(num);
   } catch (err) {
     console.error('Error rendering page:', err);
   } finally {
@@ -1609,11 +1849,55 @@ async function recomputePieces() {
   }
 }
 
+/** Font picker of the translation: presets (marked when not installed), or a typed name. */
+function setupTranslationFont() {
+  const custom = el.selectTrFont.querySelector('option[value="custom"]');
+  for (const [key, f] of Object.entries(TRANSLATION_FONTS)) {
+    const o = document.createElement('option');
+    o.value = key;
+    o.textContent = f.label + (fontInstalled(f.probe) ? '' : ' · non installato, sostituto');
+    el.selectTrFont.insertBefore(o, custom);
+  }
+  // suggestions for "Altro…": common narrow faces that are installed
+  for (const name of ['Arial Narrow', 'Roboto Condensed', 'Open Sans Condensed', 'Bahnschrift', 'Segoe UI', 'Calibri', 'Cambria', 'Garamond', 'Book Antiqua', 'Tahoma', 'Verdana']) {
+    if (!fontInstalled(name)) continue;
+    const o = document.createElement('option');
+    o.value = name;
+    el.trFontList.appendChild(o);
+  }
+  const apply = () => {
+    const v = el.selectTrFont.value;
+    el.inputTrFont.hidden = v !== 'custom';
+    const name = el.inputTrFont.value.trim();
+    if (v === 'custom') {
+      el.inputTrFont.classList.toggle('missing', !!name && !fontInstalled(name));
+      el.inputTrFont.title = name && !fontInstalled(name) ? `"${name}" non è installato: si usa un carattere sostitutivo` : 'Nome del carattere installato (es. Roboto Condensed)';
+    }
+    setTranslationFont(v === 'custom' ? { family: customFontFamily(name), stretch: '', name } : TRANSLATION_FONTS[v] ? { ...TRANSLATION_FONTS[v], name: TRANSLATION_FONTS[v].probe } : null);
+    try {
+      localStorage.setItem('trFont', v);
+      localStorage.setItem('trFontCustom', name);
+    } catch {}
+  };
+  try {
+    const v = localStorage.getItem('trFont');
+    if (v && [...el.selectTrFont.options].some(o => o.value === v)) el.selectTrFont.value = v;
+    el.inputTrFont.value = localStorage.getItem('trFontCustom') || '';
+  } catch {}
+  apply();
+  el.selectTrFont.addEventListener('change', () => {
+    apply();
+    if (el.selectTrFont.value === 'custom') el.inputTrFont.focus();
+    refreshTranslationLayer();
+  });
+  el.inputTrFont.addEventListener('change', () => { apply(); refreshTranslationLayer(); });
+}
+
 function refreshTranslationLayer() {
   const show = el.chkShowTranslation.checked;
   el.translationLayer.style.display = show ? 'block' : 'none';
   if (!show) return;
-  const r = renderTranslationLayer(el.translationLayer, state.doc, state.pieces, state.pageNum, state.zoomScale, state.selectedParaId);
+  const r = renderTranslationLayer(el.translationLayer, state.doc, state.pieces, state.pageNum, state.zoomScale, state.selectedParaId, el.pdfCanvas);
   if (state.translations.size === 0) {
     setStatus('Nessuna traduzione: usa "Pseudo" o "Importa".', 'warn');
   } else if (r.rendered) {
@@ -1621,9 +1905,74 @@ function refreshTranslationLayer() {
   }
 }
 
+const mtKey = (lang, text) => `${lang}\u0000${text}`;
+
+/** Paragraph id → machine translation, from the cache, for the current analysis. */
+function applyMachineTranslations() {
+  const lang = el.selectTrLang.value;
+  state.translations = new Map();
+  for (const p of state.doc?.paragraphs || []) {
+    const t = state.mtCache.get(mtKey(lang, p.text));
+    if (t !== undefined) state.translations.set(p.id, t);
+  }
+}
+
+/**
+ * Machine-translate the paragraphs of a page that are not translated yet
+ * (Google Translate free endpoint, as GianoReader's free mode; the request
+ * runs in Rust). One request batch at a time: a page asked for while
+ * another is being translated is picked up afterwards.
+ */
+async function machineTranslatePage(pageNum, explicit = false) {
+  if (!state.doc || !isTauri()) return;
+  if (state.translationSource !== 'google') {
+    state.translationSource = 'google';
+    applyMachineTranslations();
+  }
+  if (!el.chkShowTranslation.checked) el.chkShowTranslation.checked = true;
+  if (state.translating) { state.pendingTranslatePage = pageNum; return; }
+  const lang = el.selectTrLang.value;
+  const paras = state.doc.paragraphs.filter(p => p.translatable && p.segments.some(s => s.pageNum === pageNum) && !state.mtCache.has(mtKey(lang, p.text)));
+  if (!paras.length) {
+    await recomputePieces();
+    renderParagraphList();
+    refreshTranslationLayer();
+    return;
+  }
+  state.translating = true;
+  el.btnTranslate.disabled = true;
+  setStatus(`Traduzione di ${paras.length} paragrafi…`);
+  let unlisten = null;
+  try {
+    unlisten = await window.__TAURI__.event.listen('translate-progress', (e) => {
+      setStatus(`Traduzione ${e.payload.done}/${e.payload.total} paragrafi…`);
+    });
+    const out = await window.__TAURI__.core.invoke('translate_free', { texts: paras.map(p => p.text), source: 'auto', target: lang });
+    paras.forEach((p, i) => state.mtCache.set(mtKey(lang, p.text), out[i] || ''));
+    applyMachineTranslations();
+    await recomputePieces();
+    renderParagraphList();
+    refreshTranslationLayer();
+  } catch (err) {
+    console.error('Translation failed:', err);
+    setStatus('Traduzione fallita: ' + err, 'warn');
+    if (explicit) alert('Traduzione fallita:\n' + err);
+    state.autoTranslate = false;
+  } finally {
+    if (unlisten) unlisten();
+    state.translating = false;
+    el.btnTranslate.disabled = false;
+  }
+  const next = state.pendingTranslatePage;
+  state.pendingTranslatePage = null;
+  if (next && state.autoTranslate) machineTranslatePage(next);
+}
+
 async function applyPseudoTranslation() {
   if (!state.doc) return;
   state.translations = new Map(state.doc.paragraphs.filter(p => p.translatable).map(p => [p.id, pseudoTranslate(p.text)]));
+  state.translationSource = 'pseudo';
+  state.autoTranslate = false;
   await recomputePieces();
   el.chkShowTranslation.checked = true;
   renderParagraphList();
@@ -1639,6 +1988,8 @@ async function importTranslations(e) {
     if (map.size === 0) throw new Error('nessuna traduzione trovata nel file');
     const known = state.doc ? [...map.keys()].filter(k => state.paraById.has(k)).length : 0;
     state.translations = map;
+    state.translationSource = 'import';
+    state.autoTranslate = false;
     await recomputePieces();
     el.chkShowTranslation.checked = true;
     renderParagraphList();
@@ -1744,7 +2095,9 @@ function setupResizableSidebars() {
 // Snapshots: settings + page data + manual vs automatic results, for tuning
 // --------------------------------------------------------------------------
 
-const SNAPSHOT_VERSION = 1;
+// 2: no verdict and no reference segmentation (the note describes the
+// problem); a translation section and a second view with the translation
+const SNAPSHOT_VERSION = 2;
 
 function describeOptions(o) {
   if (!o) return '—';
@@ -1763,9 +2116,6 @@ function openSnapshotDialog() {
   }
   el.snapPage.textContent = state.pageNum;
   el.snapSettings.textContent = describeOptions(state.docOptions);
-  // default verdict follows the mode in use
-  const manual = !!state.docOptions?.manual;
-  el.snapshotDialog.querySelector(`input[name="verdict"][value="${manual ? 'manual-better' : 'reference'}"]`).checked = true;
   el.snapNote.value = '';
   // OCR pages: reference transcription for the OCR evaluation
   const ocr = currentOcr();
@@ -1865,9 +2215,156 @@ function viewPng() {
   }
 }
 
+/** CSS colour that paints nothing. */
+const isClear = c => !c || c === 'transparent' || /^rgba\(.*,\s*0\)$/.test(c);
+
+/**
+ * Copy a rendered translation layer onto `ctx`, whose units are the
+ * layer's CSS pixels: box backgrounds, balloon covers and every character
+ * where the browser laid it out (wrapping, justification and hyphens as on
+ * screen). Selection outlines are left out; boxes whose text does not fit
+ * get the amber border they have on screen.
+ */
+/** Computed `font-stretch` (a percentage) → the canvas keyword. */
+const STRETCH_KEYWORDS = { '50%': 'ultra-condensed', '62.5%': 'extra-condensed', '75%': 'condensed', '87.5%': 'semi-condensed', '100%': 'normal', '112.5%': 'semi-expanded', '125%': 'expanded' };
+
+function paintTranslationLayer(ctx, layer) {
+  const o = layer.getBoundingClientRect();
+  const local = r => ({ x: r.left - o.left, y: r.top - o.top, w: r.width, h: r.height });
+  const range = document.createRange();
+  const isLetter = ch => /[\p{L}\p{N}]/u.test(ch);
+  const drawText = (node, clip) => {
+    const cs = getComputedStyle(node);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(clip.x, clip.y, clip.w, clip.h);
+    ctx.clip();
+    ctx.font = cs.font;
+    ctx.fontStretch = STRETCH_KEYWORDS[cs.fontStretch] || 'normal';
+    ctx.fillStyle = cs.color;
+    ctx.textBaseline = 'alphabetic';
+    const m = ctx.measureText('Hg');
+    const asc = m.fontBoundingBoxAscent, desc = m.fontBoundingBoxDescent;
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+      const text = t.data;
+      const rects = [];
+      for (let i = 0; i < text.length; i++) {
+        range.setStart(t, i);
+        range.setEnd(t, i + 1);
+        const rs = range.getClientRects();
+        rects.push(rs.length ? local(rs[0]) : null);
+      }
+      for (let i = 0; i < text.length; i++) {
+        const r = rects[i];
+        if (!r || !r.w || /\s/.test(text[i])) continue;
+        // the glyph box is the font's ascent + descent: baseline at its share
+        const base = r.y + (r.h * asc) / (asc + desc);
+        ctx.fillText(text[i], r.x, base);
+        // a word broken by automatic hyphenation: the hyphen is not in the text
+        const n = rects[i + 1];
+        if (n && n.y > r.y + r.h / 2 && isLetter(text[i]) && isLetter(text[i + 1])) ctx.fillText('-', r.x + r.w, base);
+      }
+    }
+    ctx.restore();
+  };
+  for (const node of layer.querySelectorAll('.tr-seg, .tr-balloon-cover, .tr-balloon-line')) {
+    // a rotated box (rotated text): measured upright, drawn turned about its
+    // centre, as the CSS transform does on screen
+    const rot = Number(node.dataset.rot) || 0;
+    if (rot) {
+      node.style.transform = 'none';
+      const u = local(node.getBoundingClientRect());
+      ctx.save();
+      ctx.translate(u.x + u.w / 2, u.y + u.h / 2);
+      ctx.rotate((rot * Math.PI) / 180);
+      ctx.translate(-(u.x + u.w / 2), -(u.y + u.h / 2));
+    }
+    try {
+      paintNode(node);
+    } finally {
+      if (rot) {
+        ctx.restore();
+        node.style.transform = `rotate(${rot}deg)`;
+      }
+    }
+  }
+  function paintNode(node) {
+    const cs = getComputedStyle(node);
+    const r = local(node.getBoundingClientRect());
+    if (node.classList.contains('tr-balloon-cover')) {
+      const nums = (cs.clipPath.match(/-?[\d.]+(?=px)/g) || []).map(Number);
+      if (nums.length < 6 || isClear(cs.backgroundColor)) return;
+      ctx.beginPath();
+      for (let i = 0; i + 1 < nums.length; i += 2) ctx.lineTo(r.x + nums[i], r.y + nums[i + 1]);
+      ctx.closePath();
+      ctx.fillStyle = cs.backgroundColor;
+      ctx.fill();
+      return;
+    }
+    if (node.classList.contains('tr-seg') && !isClear(cs.backgroundColor)) {
+      ctx.fillStyle = cs.backgroundColor;
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+    }
+    drawText(node, node.classList.contains('tr-seg') ? r : { x: 0, y: 0, w: o.width, h: o.height });
+    if (node.classList.contains('overflow')) {
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.9)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
+    }
+  }
+}
+
+/** The current page with its translation over it (no block overlay), or
+ * null when the page has no translation. The layer is rendered off-screen,
+ * whether or not the translation is shown. */
+function translationPng() {
+  const p = state.pageNum;
+  const onPage = par => state.pieces.has(par.id) && par.segments.some(s => s.pageNum === p);
+  if (!state.doc || !state.doc.paragraphs.some(onPage)) return null;
+  const layer = document.createElement('div');
+  layer.className = 'translation-layer';
+  layer.style.display = 'block';
+  layer.style.visibility = 'hidden';
+  layer.style.width = el.translationLayer.style.width;
+  layer.style.height = el.translationLayer.style.height;
+  el.translationLayer.parentNode.appendChild(layer);
+  try {
+    renderTranslationLayer(layer, state.doc, state.pieces, p, state.zoomScale, null, el.pdfCanvas);
+    const c = document.createElement('canvas');
+    c.width = el.pdfCanvas.width;
+    c.height = el.pdfCanvas.height;
+    const ctx = c.getContext('2d');
+    ctx.drawImage(el.pdfCanvas, 0, 0);
+    const k = c.width / (layer.getBoundingClientRect().width || c.width);
+    ctx.scale(k, k);
+    paintTranslationLayer(ctx, layer);
+    return c.toDataURL('image/png');
+  } catch (err) {
+    console.warn('Snapshot translation image unavailable:', err);
+    return null;
+  } finally {
+    layer.remove();
+  }
+}
+
+/** Translation of the paragraphs on `pageNum`: full text and the piece
+ * drawn in each segment; null without translations. */
+function pageTranslation(pageNum) {
+  if (!state.doc || state.translations.size === 0) return null;
+  const paragraphs = state.doc.paragraphs
+    .filter(p => state.translations.has(p.id) && p.segments.some(s => s.pageNum === pageNum))
+    .map(p => ({ id: p.id, role: p.role, source: p.text, text: state.translations.get(p.id), pieces: state.pieces.get(p.id) || null }));
+  return {
+    source: state.translationSource,
+    lang: state.translationSource === 'google' ? el.selectTrLang.value : null,
+    font: translationFont() ? { name: translationFont().name, family: translationFont().family, stretch: translationFont().stretch || null } : null,
+    paragraphs,
+  };
+}
+
 async function saveSnapshot() {
   const pageNum = state.pageNum;
-  const verdict = el.snapshotDialog.querySelector('input[name="verdict"]:checked')?.value || 'reference';
   const note = el.snapNote.value.trim();
   const current = state.docOptions;
   const pages = [pageNum - 1, pageNum, pageNum + 1].map(p => state.pageData.get(p)).filter(Boolean);
@@ -1886,9 +2383,6 @@ async function saveSnapshot() {
 
     const curSum = pageSummary(subCurrent, pageNum, current);
     const autoSum = pageSummary(subAutoSame, pageNum, autoSameOpts);
-    let reference = null;
-    if (verdict === 'manual-better' || verdict === 'reference') reference = { source: 'snapshot-settings', leaves: curSum.leaves };
-    else if (verdict === 'auto-better') reference = { source: 'auto-same-priority', leaves: autoSum.leaves };
 
     const snapshot = {
       kind: 'pdf-xray-snapshot',
@@ -1897,7 +2391,6 @@ async function saveSnapshot() {
       file: state.fileName,
       pageNum,
       pageCount: state.totalPageCount,
-      verdict,
       note,
       settings: {
         options: current,
@@ -1920,14 +2413,16 @@ async function saveSnapshot() {
         autoSamePriority: autoSum,
         autoDefault: pageSummary(subAutoDefault, pageNum, autoDefaultOpts),
       },
-      reference,
+      translation: pageTranslation(pageNum),
       pages,
     };
 
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
     const base = (state.fileName || 'document').replace(/\.pdf$/i, '').slice(0, 40);
-    const stem = `${base}_p${pageNum}_${verdict}_${stamp}`;
+    const stem = `${base}_p${pageNum}_${stamp}`;
     const png = el.snapPng.checked ? viewPng() : null;
+    const trPng = el.snapPng.checked ? translationPng() : null;
+    if (trPng) snapshot.translationImage = `${stem.replace(/[^\p{L}\p{N}._-]/gu, '_')}_tr.png`;
     let ocrPng = null;
     const ocrRes = currentOcr();
     if (ocrRes && isTauri()) {
@@ -1939,11 +2434,12 @@ async function saveSnapshot() {
     const json = JSON.stringify(snapshot, null, 1);
 
     if (isTauri()) {
-      const path = await invoke('save_snapshot', { fileStem: stem, json, pngBase64: png, ocrPngBase64: ocrPng });
+      const path = await invoke('save_snapshot', { fileStem: stem, json, pngBase64: png, ocrPngBase64: ocrPng, trPngBase64: trPng });
       setStatus(`Snapshot salvato: ${path}`, 'ok');
       try { await window.__TAURI__.opener?.revealItemInDir(path); } catch (_) { /* best effort */ }
     } else {
       download(json, `${stem}.json`, 'application/json');
+      if (trPng) { const a = document.createElement('a'); a.href = trPng; a.download = `${stem}_tr.png`; a.click(); }
       setStatus('Snapshot scaricato.', 'ok');
     }
   } catch (err) {

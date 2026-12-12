@@ -6,7 +6,8 @@
 //! is a topological sort of Breuel's pairwise relations (T. Breuel, "High
 //! Performance Document Layout Analysis", 2003):
 //!
-//! 1. `a` precedes `b` if they overlap horizontally and `a` is above `b`;
+//! 1. `a` precedes `b` if they overlap horizontally and `a` is above `b`
+//!    (a short block within the height of a much taller `b` is beside it);
 //! 2. `a` precedes `b` if `a` is entirely left of `b` and no block (or
 //!    figure) lying vertically between them overlaps both horizontally.
 //!
@@ -35,7 +36,11 @@ pub fn reading_order(blocks: &[Bounds], roles: &[&'static str], separators: &[Bo
     let precedes = |a: usize, b: usize| -> bool {
         let (ba, bb) = (&nodes[a], &nodes[b]);
         if h_overlaps(ba, bb) {
-            return ba.cy() < bb.cy() && ba.y < bb.y + 0.5 * bb.h;
+            // a short block lying within the height of a much taller one is
+            // beside it, not above (a table cell next to the narrow top of
+            // an L-shaped column that widens below the table)
+            let beside = ba.h < 0.25 * bb.h && ba.y >= bb.y - 0.5 && ba.y1() <= bb.y1() + 0.5;
+            return !beside && ba.cy() < bb.cy() && ba.y < bb.y + 0.5 * bb.h;
         }
         if ba.x1() <= bb.x + 0.5 {
             let (top, bottom) = if ba.cy() < bb.cy() { (ba.y1(), bb.y) } else { (bb.y1(), ba.y) };
@@ -120,5 +125,14 @@ mod tests {
         assert_eq!(reading_order(&blocks, &roles, &fig), vec![1, 0, 2, 3]);
         // without the figure the left column is read top to bottom first
         assert_eq!(reading_order(&blocks, &roles, &[]), vec![1, 2, 0, 3]);
+    }
+
+    #[test]
+    fn table_cell_beside_an_l_shaped_column_comes_after_it() {
+        // the left column is narrow beside the table and widens below it:
+        // the table's first cells overlap its bounds but sit beside it
+        let blocks = [b(23.0, 35.0, 222.0, 520.0), b(221.0, 119.0, 47.0, 8.0), b(221.0, 136.0, 57.0, 8.0), b(265.0, 422.0, 219.0, 71.0)];
+        let roles = [BODY; 4];
+        assert_eq!(reading_order(&blocks, &roles, &[]), vec![0, 1, 2, 3]);
     }
 }

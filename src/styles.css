@@ -637,6 +637,27 @@ body, html {
   box-shadow: 0 0 20px rgba(0, 240, 255, 0.2);
 }
 
+/* "Raggi X" off: the page as it is */
+.no-xray #pdf-canvas,
+.no-xray .tr-balloon,
+.no-xray .tr-seg.on-page { filter: none; }
+
+.compact-select {
+  width: auto;
+  padding: 4px 26px 4px 8px;
+  font-size: 12px;
+}
+.compact-input {
+  width: 150px;
+  padding: 5px 8px;
+  font-size: 12px;
+  color: inherit;
+  background: rgba(7, 16, 30, 0.8);
+  border: 1px solid rgba(0, 240, 255, 0.25);
+  border-radius: 6px;
+}
+.compact-input.missing { border-color: rgba(251, 191, 36, 0.9); }
+
 #overlay-canvas {
   position: absolute;
   top: 0;
@@ -1137,8 +1158,18 @@ input[type=range]::-webkit-slider-thumb:hover {
   overflow-wrap: break-word;
   box-shadow: 0 0 0 1px rgba(0, 240, 255, 0.12);
 }
+/* on the page's own background colour: same X-ray filter as #pdf-canvas */
+.tr-seg.on-page {
+  box-shadow: none;
+  filter: invert(0.92) hue-rotate(185deg) saturate(1.8) contrast(1.25) brightness(0.9);
+}
 .tr-seg.selected { box-shadow: 0 0 0 2px rgba(244, 114, 182, 0.9); }
 .tr-seg.overflow { box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.9); }
+/* contents entry: entry · dots filling the room · page number */
+.tr-seg.tr-leader-row { display: flex; white-space: nowrap; }
+.tr-lead-title { flex: 0 1 auto; min-width: 0; overflow: hidden; }
+.tr-lead-dots { flex: 1 1 0; min-width: 0; overflow: hidden; margin: 0 0.25em; text-align: right; }
+.tr-lead-ref { flex: none; }
 
 /* comic balloons: translation drawn inside the balloon shape */
 .tr-balloon {

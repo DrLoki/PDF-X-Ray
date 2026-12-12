@@ -1,10 +1,12 @@
 //! Which pages need OCR.
 //!
 //! A page is a **scan** when it has (almost) no text layer and placed images
-//! cover most of it: the text is in the pixels. Pages that already carry an
-//! OCR text layer (often invisible, over the scan) are **text**: their layer
-//! is used as is. Everything else is text too; the user can force OCR on any
-//! page from the interface.
+//! cover most of it: the text is in the pixels. A scan whose text layer was
+//! written by Tesseract (its invisible `GlyphLessFont`, as `ocrmypdf` and
+//! most scanners' software leave it) is an **ocr-layer** page: the layer is
+//! usable but often poor (dot leaders read as letters, a size per line), and
+//! the interface offers to recognise it again. Everything else is text; the
+//! user can force OCR on any page from the interface.
 
 use crate::model::PageInput;
 use crate::text::visible_len;
@@ -14,12 +16,14 @@ use serde::Serialize;
 pub const MIN_TEXT_CHARS: usize = 40;
 /// Share of the page that images must cover for a scan.
 pub const MIN_IMAGE_COVER: f32 = 0.5;
+/// Share of the visible characters in Tesseract's font for an OCR layer.
+pub const MIN_OCR_LAYER_SHARE: f32 = 0.8;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageKind {
     pub page_num: u32,
-    /// `text` | `scan`
+    /// `text` | `scan` | `ocr-layer`
     pub kind: String,
     /// Visible characters of the PDF text layer.
     pub chars: usize,
@@ -48,11 +52,19 @@ pub fn image_cover(page: &PageInput) -> f32 {
     hit as f32 / (N * N) as f32
 }
 
+/// Text run in the invisible font Tesseract writes its text layer with.
+fn tesseract_run(font_name: Option<&str>) -> bool {
+    font_name.is_some_and(|f| f.to_ascii_lowercase().contains("glyphless"))
+}
+
 pub fn classify_page(page: &PageInput) -> PageKind {
     let chars: usize = page.items.iter().map(|it| visible_len(&it.text)).sum();
+    let tess: usize = page.items.iter().filter(|it| tesseract_run(it.font_name.as_deref())).map(|it| visible_len(&it.text)).sum();
     let cover = image_cover(page);
     let (kind, reason) = if chars < MIN_TEXT_CHARS && cover >= MIN_IMAGE_COVER {
         ("scan", format!("{chars} caratteri nello strato di testo, immagini sul {:.0}% della pagina", cover * 100.0))
+    } else if chars >= MIN_TEXT_CHARS && cover >= MIN_IMAGE_COVER && tess as f32 >= MIN_OCR_LAYER_SHARE * chars as f32 {
+        ("ocr-layer", format!("scansione con strato OCR Tesseract ({chars} caratteri), immagini sul {:.0}% della pagina", cover * 100.0))
     } else if chars >= MIN_TEXT_CHARS {
         ("text", format!("{chars} caratteri nello strato di testo"))
     } else {
@@ -84,6 +96,16 @@ mod tests {
         let items = (0..20).map(|_| run("hidden OCR text layer")).collect();
         let p = page(items, vec![Bounds { x: 0.0, y: 0.0, w: 600.0, h: 800.0 }]);
         assert_eq!(classify_page(&p).kind, "text");
+    }
+
+    #[test]
+    fn tesseract_layer_over_a_scan_is_an_ocr_layer() {
+        let items = (0..20).map(|_| TextElement { font_name: Some("GlyphLessFont".into()), ..run("hidden OCR text layer") }).collect();
+        let p = page(items, vec![Bounds { x: 0.0, y: 0.0, w: 600.0, h: 800.0 }]);
+        assert_eq!(classify_page(&p).kind, "ocr-layer");
+        // the same layer without a scan under it is text
+        let items = (0..20).map(|_| TextElement { font_name: Some("GlyphLessFont".into()), ..run("hidden OCR text layer") }).collect();
+        assert_eq!(classify_page(&page(items, vec![])).kind, "text");
     }
 
     #[test]

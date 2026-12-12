@@ -8,7 +8,7 @@
 
 use crate::lines::{group_rows, Line};
 use crate::model::Bounds;
-use crate::text::{has_caption_prefix, is_page_number, repetition_key, visible_len};
+use crate::text::{has_caption_prefix, has_leader, is_caps_line, is_page_number, repetition_key, visible_len};
 use crate::xycut::{BoxKind, Leaf};
 
 pub const BODY: &str = "body";
@@ -38,7 +38,7 @@ pub fn struct_role_to_role(r: &str) -> Option<&'static str> {
 }
 
 fn leaf_text(lines: &[Line], leaf: &Leaf) -> String {
-    leaf.lines.iter().map(|&i| lines[i].text.as_str()).collect::<Vec<_>>().join(" ")
+    crate::text::join_words(leaf.lines.iter().map(|&i| lines[i].text.as_str()))
 }
 
 pub fn classify_leaf(lines: &[Line], leaf: &Leaf, page: &Bounds, images: &[Bounds], body_fs: f32, use_tags: bool) -> &'static str {
@@ -118,6 +118,12 @@ pub fn classify_leaf(lines: &[Line], leaf: &Leaf, page: &Bounds, images: &[Bound
     let avg_fs = ls.iter().map(|l| l.fs * l.chars().max(1) as f32).sum::<f32>() / total as f32;
     let italic = ls.iter().filter(|l| l.italic).map(|l| l.chars()).sum::<usize>() * 2 > total;
 
+    // a contents page or an index (dot leaders) is body text, whatever its
+    // size or place
+    if ls.iter().any(|l| has_leader(&l.text)) {
+        return BODY;
+    }
+
     // --- captions ------------------------------------------------------------
     let near_image = images.iter().any(|img| {
         let below = b.y - img.y1();
@@ -132,7 +138,9 @@ pub fn classify_leaf(lines: &[Line], leaf: &Leaf, page: &Bounds, images: &[Bound
     if rows <= 6 && prefix && (near_image || avg_fs < body_fs * 0.97 || italic) {
         return CAPTION;
     }
-    if rows <= 4 && near_image && (avg_fs < body_fs * 0.97 || italic) {
+    // (a short line in capitals next to a picture is a title, not a caption)
+    let title = rows == 1 && is_caps_line(&text);
+    if rows <= 4 && near_image && !title && (avg_fs < body_fs * 0.97 || italic) {
         return CAPTION;
     }
 

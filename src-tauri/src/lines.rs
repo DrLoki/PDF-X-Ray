@@ -388,6 +388,65 @@ fn make_line(frags: &[Frag], idxs: &[usize]) -> Line {
 /// bottom for horizontal text, right to left for text rotated 90°…), each
 /// row sorted along the reading direction.
 pub fn group_rows(lines: &[Line], idxs: &[usize]) -> Vec<Vec<usize>> {
+    // vertical columns (CJK) of separate blocks in one leaf, such as two
+    // balloons one above the other: rows of each block, block after block
+    if idxs.len() > 1 && idxs.iter().all(|&i| lines[i].rot != 0) {
+        let blocks = rotated_blocks(lines, idxs);
+        if blocks.len() > 1 {
+            return blocks.iter().flat_map(|b| rows_of(lines, b)).collect();
+        }
+    }
+    rows_of(lines, idxs)
+}
+
+/// Rotated lines split into blocks of text that touch (in the reading
+/// frame: overlapping along the reading direction and within ~1.2 line
+/// thicknesses across it), in reading order: along the reading direction
+/// when two blocks do not overlap on it (top to bottom for columns), else
+/// line after line.
+fn rotated_blocks(lines: &[Line], idxs: &[usize]) -> Vec<Vec<usize>> {
+    let n = idxs.len();
+    let mut block: Vec<usize> = (0..n).collect();
+    let gap = |a0: f32, a1: f32, b0: f32, b1: f32| (a0.max(b0) - a1.min(b1)).max(0.0);
+    for i in 0..n {
+        for j in i + 1..n {
+            let (a, b) = (&lines[idxs[i]].fb, &lines[idxs[j]].fb);
+            if a.h_overlap(b) > 0.0 && gap(a.y, a.y1(), b.y, b.y1()) <= a.h.min(b.h) * 1.2 {
+                let (from, to) = (block[j], block[i]);
+                if from != to {
+                    for k in block.iter_mut() {
+                        if *k == from {
+                            *k = to;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut ids: Vec<usize> = Vec::new();
+    for i in 0..n {
+        match ids.iter().position(|&b| b == block[i]) {
+            Some(k) => out[k].push(idxs[i]),
+            None => {
+                ids.push(block[i]);
+                out.push(vec![idxs[i]]);
+            }
+        }
+    }
+    let bbox = |g: &Vec<usize>| Bounds::union_all(g.iter().map(|&i| &lines[i].fb)).unwrap_or_default();
+    out.sort_by(|a, b| {
+        let (ba, bb) = (bbox(a), bbox(b));
+        if ba.h_overlap(&bb) <= 0.0 {
+            ba.x.total_cmp(&bb.x)
+        } else {
+            ba.y.total_cmp(&bb.y)
+        }
+    });
+    out
+}
+
+fn rows_of(lines: &[Line], idxs: &[usize]) -> Vec<Vec<usize>> {
     let mut sorted: Vec<usize> = idxs.to_vec();
     sorted.sort_by(|&a, &b| lines[a].fb.cy().total_cmp(&lines[b].fb.cy()));
     let mut rows: Vec<(Bounds, Vec<usize>)> = Vec::new();

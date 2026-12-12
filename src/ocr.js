@@ -30,7 +30,7 @@ export async function rasterizePage(pdfDoc, pageNum, dpi = OCR_DPI) {
 }
 
 /** Run the OCR on a rendered page. Returns { page, items, scale } (see `ocr_page`). */
-export async function recognizeCanvas(invoke, raster) {
+export async function recognizeCanvas(invoke, raster, lang = 'latin') {
   const ctx = raster.canvas.getContext('2d', { willReadFrequently: true });
   const img = ctx.getImageData(0, 0, raster.width, raster.height);
   const bytes = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
@@ -39,6 +39,7 @@ export async function recognizeCanvas(invoke, raster) {
       'x-width': String(raster.width),
       'x-height': String(raster.height),
       'x-scale': String(raster.scale),
+      'x-lang': lang,
     },
   });
 }
