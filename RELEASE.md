@@ -1,131 +1,104 @@
-# Release Notes — v0.2.0
+# Release Notes — v0.3.0
 
 ## Overview
 
-Questa release cambia l'obiettivo dell'analisi: dalla sola segmentazione della pagina in blocchi alla ricostruzione del **flusso di lettura** e dei **paragrafi logici**, le unità corrette per la traduzione. Un paragrafo spezzato da cambio colonna, cambio pagina, box o figura viene ricomposto in un'unica unità. Header, footer, numeri di pagina, didascalie e note vengono riconosciuti e tenuti fuori dal flusso del testo principale. La traduzione può essere sovrapposta al PDF originale, ridistribuita sui blocchi di partenza.
+Questa release porta l'analisi oltre i PDF con strato di testo. Le pagine scansionate vengono riconosciute con un **OCR offline** (PaddleOCR PP-OCRv5, in Rust), in alfabeto latino, giapponese, cinese e coreano. I **fumetti e i manga** vengono scomposti in vignette e balloon e letti nel loro ordine. Oltre ai PDF si possono aprire archivi **CBZ**, cartelle di immagini e singole immagini.
 
-Tutta l'analisi avviene ora nel motore Rust, sull'intero documento e in punti PDF, quindi i risultati non dipendono più dal livello di zoom.
+La traduzione diventa completa: il pulsante **Traduci** usa Google Translate (modalità gratuita di GianoReader). Nei fumetti la traduzione prende il posto del lettering dentro la forma del balloon, e il carattere della traduzione si può scegliere, per esempio Arial Narrow per i testi lunghi.
+
+Il motore di layout riconosce ora tabelle, elenchi, indici con puntini di guida, testo ruotato, glifi ornamentali e immagini di sfondo decorative.
 
 ---
 
 ## Novità e Miglioramenti
 
-### 1. Nuova pipeline di analisi in Rust
-Il vecchio modulo `gutter_detection.rs` è stato sostituito da una pipeline a moduli:
+### 1. OCR delle pagine scansionate
+- Le pagine senza strato di testo (scansioni, pagine fatte solo di immagini) vengono riconosciute in automatico, in base ai caratteri presenti e alla copertura delle immagini. Si può forzare la scelta per documento o per pagina: *Automatico*, *Strato di testo* o *OCR*.
+- Il riconoscimento usa **PaddleOCR PP-OCRv5** (rilevamento *mobile* più riconoscimento per lingua) su `rten`, in Rust puro, sulla CPU e senza connessione. Le righe riconosciute diventano frammenti di testo e passano per la stessa pipeline di layout dello strato di testo.
+- **Lingue**: alfabeto latino (accenti compresi), giapponese (colonne verticali, furigana rimossi), cinese semplificato e tradizionale, coreano. In modalità *Automatica* la lingua si ricava da `ComicInfo.xml`, dai metadati del PDF o dalla scrittura del titolo o del nome del file. Il giapponese imposta anche la lettura da destra a sinistra.
+- **Modelli**: ogni lingua scarica i suoi modelli una sola volta, al primo uso e dopo conferma (circa 13 MB per il latino, 21 MB per giapponese e cinese, 18 MB per il coreano). Vengono scaricati dalla release GitHub `models-v1`, con Hugging Face come alternativa, e verificati con SHA-256.
+- **Raddrizzamento**: le pagine storte tra −4° e 4° vengono raddrizzate prima del riconoscimento.
+- **Coda in background**: la pagina corrente viene riconosciuta per prima ed è subito leggibile. Il resto del documento segue la pagina che si sta leggendo; su CPU con almeno 8 core si riconoscono due pagine alla volta.
+- **Strati Tesseract**: le scansioni che hanno già uno strato di testo Tesseract (spesso scadente) vengono riconosciute; l'app chiede se rifare il riconoscimento con PaddleOCR o tenere lo strato esistente.
+- Le parole incerte vengono evidenziate nell'overlay **Words**.
+- **Indici riconosciuti**: sulle pagine dei contenuti, titolo, puntini e numero di pagina riconosciuti come pezzi separati vengono riuniti in una voce sola (`Titolo .......... 14`).
+- Le pagine in bianco e nero CCITT/JBIG2 e le immagini JPEG 2000 vengono ora visualizzate: i decoder WebAssembly di pdf.js 6 vengono distribuiti con l'app. Prima queste pagine risultavano bianche e l'OCR non trovava nulla.
 
-| Modulo | Compito |
-|---|---|
-| `lines.rs` | Ricostruzione delle righe dai frammenti di testo e gestione dei capilettera |
-| `xycut.rs` | XY-Cut ricorsivo sulle righe, con box bordati e tabelle |
-| `roles.rs` | Classificazione dei blocchi per ruolo |
-| `order.rs` | Ordine di lettura |
-| `flow.rs` | Suddivisione in paragrafi e cucitura tra blocchi e pagine |
-| `reflow.rs` | Ridistribuzione del testo tradotto |
-| `text.rs` | Normalizzazione del testo, sillabazione, euristiche lessicali |
-| `pipeline.rs`, `model.rs` | Orchestrazione e modello dati |
+### 2. Fumetti e manga
+- Sulle pagine a fumetti vengono rilevate le **vignette** e i **contenitori di testo**: balloon, didascalie, testo libero, onomatopee. Ogni contenitore è un'unità di traduzione.
+- Ordine di lettura del fumetto: vignette per fasce e poi per colonne, da sinistra a destra o da destra a sinistra (*Lettura fumetti*), e contenitori dall'alto a sinistra.
+- Il rilevamento è automatico, ma si può forzare per documento o per pagina (*Fumetto*).
+- La forma interna e il colore di fondo di ogni balloon vengono esportati con i segmenti (JSON del documento) per GianoReader.
 
-### 2. Nessun testo perso
-- Ogni riga viene assegnata a esattamente un blocco: i tagli si fanno in base al centro delle righe, e un gruppo troppo stretto viene unito al blocco vicino invece di essere scartato. In 0.1.1 il titolo centrato e il footer di `page5` sparivano.
-- Le statistiche (`inputChars` / `outputChars`) permettono di verificare la conservazione del testo su ogni documento.
+### 3. Documenti fatti di immagini
+- Oltre ai PDF si aprono archivi **`.cbz` / `.zip`**, **cartelle di immagini** (pulsante *Cartella* o trascinamento della cartella) e uno o più file immagine.
+- Le pagine vengono lette e decodificate solo quando servono, poi riconosciute e impaginate come fumetti. Un `ComicInfo.xml` che dichiara un manga da destra a sinistra imposta la direzione di lettura.
 
-### 3. Ricostruzione del testo
-- Le righe vengono costruite prima dell'XY-Cut, scorrendo i frammenti da sinistra a destra. Un gutter di colonna separa sempre le righe, e un elemento alto in una colonna non può più unire due righe dell'altra.
-- Lo spazio tra frammenti si inserisce in base al distacco reale, non più sempre: `tra` + `duzione` → `traduzione`.
-- Capilettera ricomposti: `T` + `he Cosmere` → `The Cosmere`.
-- Le legature tipografiche (`ﬁ`, `ﬂ`, …) vengono espanse; i soft hyphen (U+00AD) vengono rimossi.
-- Sillabazione a fine riga ricomposta: `tradu-` + `zione` → `traduzione`. Se il documento usa i soft hyphen per gli a capo, un `-` a fine riga è un composto reale e viene mantenuto (`storm-blasted`, `high-stakes`).
+### 4. Traduzione
+- **Traduci** traduce con Google Translate nella modalità gratuita di GianoReader, con lo stesso endpoint, gli stessi limiti e lo stesso raggruppamento delle richieste. La richiesta parte dal backend Rust e il testo dei paragrafi viene inviato a Google. Si traduce prima la pagina corrente, poi ogni pagina che si apre. La lingua di destinazione si sceglie accanto al pulsante.
+- Le traduzioni sono legate al testo del paragrafo, quindi restano valide quando l'OCR in background rifà l'analisi.
+- **Balloon**: la traduzione sostituisce il lettering. L'interno del balloon viene dipinto con il suo colore e il testo va a capo dentro la forma, rimpicciolendosi se serve. Le didascalie sono allineate a sinistra; testo libero e onomatopee restano nel loro rettangolo.
+- **Carattere della traduzione**: per default segue l'originale (serif, sans o mono; il carattere da fumetto sui fumetti). Si può scegliere tra preset come **Arial Narrow**, che fa stare le traduzioni lunghe senza rimpicciolirle, oppure qualsiasi carattere installato (*Altro carattere…*). I caratteri non installati vengono segnalati e sostituiti. La scelta viene ricordata e salvata negli snapshot.
+- **Righe singole**: una cella o una voce di una riga si allarga verso destra nello spazio libero, fino al blocco successivo, prima di rimpicciolire il testo.
+- **Indici**: nelle voci con puntini di guida il numero di pagina resta sul bordo destro e i puntini riempiono lo spazio in mezzo, come nella stampa.
+- **Testo ruotato**: didascalie verticali e crediti a margine vengono tradotti nel loro verso. Il riquadro viene impaginato nella direzione di lettura e ruotato come l'originale.
+- Il testo tradotto sta sullo sfondo della pagina, con lo stesso filtro X-ray.
 
-### 4. Segmentazione più robusta
-- Fallback per colonne con elementi a cavallo del gutter: le righe che attraversano la linea di separazione vengono isolate con tagli orizzontali. Il fallback viene tentato anche quando i gap globali isolano solo elementi sottili, come un credito verticale a margine.
-- Immagini e box fanno da ostacoli nelle proiezioni, quindi un taglio non può più attraversare una figura. Le immagini di sfondo con testo stampato sopra non sono ostacoli, così non nascondono il gutter tra le colonne.
-- La soglia verticale automatica dipende dall'interlinea del blocco (3.5 × lo spazio mediano tra le righe, fra ½ e 1 em) invece di valere sempre 1 em: gli stacchi di sezione e lo spazio sopra i titoli vengono separati.
-- I box bordati vengono riconosciuti di nuovo. Con pdf.js 6 il rilevamento dei rettangoli non funzionava più, perché il formato dei tracciati di `constructPath` è cambiato. Ora tiene conto della matrice di trasformazione (CTM) e dei form XObject.
-- Le griglie di rettangoli adiacenti diventano un'unica tabella. Una campitura dietro una singola riga (ad esempio un titolo evidenziato) non viene trattata come box.
+### 5. Motore di layout
+- **Tabelle ed elenchi**: celle, voci di elenco e voci d'indice sono unità separate e non vengono mai cucite tra righe diverse. Una tabella che attraversa le colonne non viene più scambiata per un gutter.
+- **Indici e sommari**: i blocchi con puntini di guida (`. . . . 47`, `....12, 31`) sono testo e non vengono scambiati per didascalie o note. Ogni riga con puntini è una voce, anche nei blocchi di una o due righe.
+- **Testo ruotato** (90°, 180°, 270°): le righe vengono ricostruite nel loro sistema di riferimento, così didascalie e crediti verticali si leggono nell'ordine giusto. Ogni segmento ha la sua direzione di lettura (`rot`).
+- **Ruolo `decoration`**: glifi ornamentali (font di simboli, frammenti di 1–2 caratteri impilati) vengono riconosciuti e non tradotti.
+- **Immagini di sfondo**: un'illustrazione attorno a cui scorre il testo, o che esce dalla pagina, è decorazione e non un ostacolo per i tagli.
+- **Box**: riconosciuti anche i rettangoli con angoli arrotondati. Vengono scartati i rettangoli che escono dalla pagina o i cui bordi attraversano il testo.
+- I titoli grandi non vengono più stirati attraverso il gutter. Una riga corta isolata tutta in maiuscolo diventa un titolo.
 
-### 5. Ruoli dei blocchi
-Ogni blocco riceve un ruolo: `body`, `heading`, `header`, `footer`, `page-number`, `caption`, `footnote`, `sidebar`, `table`, `figure-text`. I criteri sono:
-- **header e footer**: posizione nei margini, confermata dalla ripetizione dello stesso testo alla stessa altezza su pagine vicine (le cifre e i numeri romani dei folii vengono ignorati nel confronto);
-- **numeri di pagina**: schemi come `12`, `xii`, `Page 3`, `3 / 120`, `Pag. 7 di 30`;
-- **didascalie**: prefissi come `Fig.`, `Figure`, `Tabella`, `Abb.`, `Fonte:`, oppure vicinanza a un'immagine con corpo minore o corsivo;
-- **note a piè di pagina**: parte bassa della pagina, corpo ridotto, marcatore iniziale;
-- **testo verticale** (crediti, etichette a margine): `figure-text`;
-- **titoli**: corpo maggiore oppure riga interamente in grassetto. Un attacco in grassetto a inizio paragrafo ("**Chapter 1.** This walks you…") resta nel suo paragrafo.
+### 6. Interfaccia
+- La finestra passa a quattro colonne: documento, pagina, **Layout Engine** in una colonna dedicata e albero DOM. Le colonne si ridimensionano in modo indipendente.
+- Nuovi controlli: *Testo del documento* e *Questa pagina* (testo, OCR, fumetto), *Lingua OCR*, *Lettura fumetti*, lingua e carattere della traduzione.
+- Barra di avanzamento dell'OCR con le pagine in coda e il tempo stimato.
 
-### 6. Ordine di lettura
-Ordinamento topologico secondo le regole di Breuel, con le immagini come separatori. L'ordine dell'albero XY-Cut, che dipende dalla priorità scelta, serve solo a decidere i casi di parità. Gli header vengono letti per primi; note, testo verticale, footer e numeri di pagina per ultimi.
-
-### 7. Paragrafi logici e cucitura
-- I paragrafi dentro un blocco si separano in base a interlinea, rientro, rientro sporgente, riga finale corta, elenchi puntati e cambi di corpo o di peso.
-- I paragrafi interrotti da cambio colonna, cambio pagina o box vengono ricuciti. Didascalie, note e header che stanno in mezzo non interrompono la cucitura e vengono registrati come interruzioni.
-- Ogni giunzione indica il tipo (`column`, `page`, `box`), se c'è stata un'interruzione e se è stata ricomposta una parola sillabata.
-
-### 8. Supporto Tagged PDF
-- Vengono letti i marked content (MCID), gli `/Artifact` e lo StructTree, ruoli compresi.
-- Sulle pagine taggate l'ordine di lettura e le unità seguono la struttura: un elemento `P` diviso su due colonne resta un solo paragrafo. Gli `/Artifact` diventano header, footer o numeri di pagina.
-- Il supporto può essere disattivato con l'opzione **Usa Tagged PDF**.
-
-### 9. Overlay di traduzione
-- Ogni paragrafo logico è un'unità di traduzione. Le unità si esportano in JSON (**Unità di traduzione · JSON**) e lo stesso file, con i campi `translation` compilati, si reimporta con **Importa**. Viene accettato anche il formato `{ "par12": "…" }`.
-- Il testo tradotto viene ridistribuito sui pezzi del paragrafo originale, in proporzione alla loro lunghezza, preferendo i confini di frase.
-- Ogni pezzo viene adattato al proprio box mantenendo interlinea, peso e allineamento. I box in cui il testo non entra comunque vengono evidenziati.
-- Il pulsante **Pseudo** genera una pseudo-traduzione più lunga del 30%, per collaudare re-flow e adattamento senza un motore di traduzione.
-
-### 10. Interfaccia
-- Nuova tab **Paragrafi** con i paragrafi della pagina o dell'intero documento: ruolo, pagine coperte, numero di cuciture e stato della traduzione.
-- Nuovo overlay **Flow**: numeri d'ordine di lettura e frecce di continuazione tra colonne (`↪ p.N` / `↩ p.N` tra pagine).
-- I blocchi sono colorati per ruolo. L'inspector mostra ruolo, ordine, testo del blocco, testo ricomposto del paragrafo e traduzione.
-- Il documento viene estratto in background con indicazione dell'avanzamento, a partire dalla pagina corrente.
-- Rendering nitido sugli schermi HiDPI; la toolbar va a capo quando lo spazio non basta.
-- **Barra di avanzamento** durante l'apertura: preparazione, estrazione pagina per pagina e analisi del layout, con il tempo stimato alla fine. La stima dell'analisi si affina con le analisi già eseguite nella sessione.
-- Corretto l'errore all'apertura di un secondo PDF (`state.pdfDoc.destroy is not a function`): con pdf.js 6 il documento precedente si rilascia tramite il loading task.
-- Nuovi formati di esportazione: documento completo in JSON, paragrafi in TXT, unità di traduzione in JSON. L'esportazione HTML ora applica l'escape al testo.
-
-### 11. Snapshot per tarare le euristiche
-- Pulsante **📸 Snapshot** nel pannello Layout Engine. Salva in `Documenti/PDF-X-Ray/snapshots` un JSON e un PNG della vista. Il JSON contiene:
-  - i dati estratti della pagina e delle pagine vicine;
-  - le impostazioni in uso;
-  - il giudizio dell'utente (manuale meglio, automatico meglio, corretto, entrambi sbagliati) e una nota;
-  - i risultati con le impostazioni correnti, con le soglie automatiche alla stessa priorità e con le impostazioni automatiche predefinite;
-  - la segmentazione di riferimento validata.
-- Diagnostica dei tagli: ogni nodo dell'albero (`diag`) riporta le soglie usate, il gap più grande su ciascun asse anche se sotto soglia, i gap candidati, i tentativi e la decisione finale.
-- `cli_analyze --eval <cartella>` misura quanto le soglie automatiche riproducono i riferimenti (F1 a coppie di righe). Gli snapshot copiati in `src-tauri/tests/snapshots/` con `"minAutoScore"` diventano test di regressione.
-
-### 12. CLI, strumenti e test
-- `cli_analyze` accetta una singola pagina (formato precedente) o un documento `{ "pages": [...], "options": {...} }`.
+### 7. Snapshot e strumenti
+- Gli snapshot (versione 2) hanno solo la nota, senza giudizio né riferimento. Salvano anche la traduzione della pagina e due PNG: la vista con i blocchi e la pagina con la traduzione sovrapposta.
+- Gli snapshot OCR salvano l'immagine passata al motore e una trascrizione di riferimento. `cli_analyze --eval-ocr` misura CER e WER.
+- Gli snapshot di fumetti vengono valutati con `cli_analyze --eval-comic`, che misura il raggruppamento (F1) e la concordanza dell'ordine.
 - Nuove opzioni di `cli_analyze`:
 
 | Opzione | Effetto |
 |---|---|
-| `--text` | stampa i paragrafi logici con ruolo e giunzioni |
-| `--priority` | sceglie la priorità di taglio |
-| `--strategy` | sceglie la strategia per le soglie |
-| `--no-tags` | ignora le informazioni del Tagged PDF |
-| `--no-stitch` | disattiva la cucitura dei paragrafi |
-| `--distribute` | ridistribuisce un testo tradotto sui segmenti |
-| `--eval` | valuta gli snapshot rispetto alla segmentazione di riferimento |
+| `--ocr IMAGE` | riconosce un'immagine e stampa le righe |
+| `--ref FILE` | con `--ocr`: confronta con una trascrizione e stampa CER / WER |
+| `--dpi N` | con `--ocr`: passa le righe alla pipeline di layout |
+| `--comic` / `--rtl` | con `--ocr`: impagina la pagina come fumetto |
+| `--eval-ocr` | valuta gli snapshot OCR |
+| `--eval-comic` | valuta gli snapshot di fumetti |
 
-- `tools/extract_page.js` usa lo stesso estrattore dell'app (`src/extract.js`). Funziona con Node 22 e accetta una pagina, `all` o un intervallo (`10-14`).
-- Nuova suite di test (`npm test`): test unitari per modulo e test di integrazione sui fixture (`src-tauri/tests/fixtures/`), con documenti sintetici multi-pagina e un caso Tagged PDF.
-- Nuova documentazione `docs/layout-pipeline.md` (sostituisce `docs/gutter-detection.md`); aggiornati `docs/cli-analyze.md` e il README.
+- `tools/vendor_pdfjs.mjs` copia pdf.js (libreria, worker, decoder WebAssembly, profilo CMYK) da `node_modules` in `src/assets/pdfjs/` a ogni `npm install` e prima di `tauri dev` / `tauri build`. Le copie non sono più versionate.
 
 ---
 
 ## Modifiche incompatibili
 
-- **Comando Tauri**: `analyze_layout_auto_gutter` è sostituito da `analyze_document(pages, options)`, che restituisce un `DocumentResult` (pagine, paragrafi, statistiche). Il nuovo comando `distribute_translations` ridistribuisce i testi tradotti.
-- **Unità di misura**: coordinate e soglie dei cursori sono in punti PDF, non più in pixel dello schermo. I valori di default di *Min Block Width* e *Min Block Height* sono ora 20 pt e 0 pt.
-- **Formato di output**: i campi dei nodi JSON sono in camelCase. Le foglie hanno in più `role`, `readingOrder` e `paragraphIds`, e gli ID dei blocchi includono il numero di pagina (`p3-b12`).
-- **Motore JavaScript rimosso**: `src/xycut.js` non esiste più e l'analisi richiede l'app desktop (Tauri).
-- **Fixture spostati**: `page*.json` si trovano ora in `src-tauri/tests/fixtures/`.
+- **Modello dati**: i segmenti hanno in più `rot` (direzione di lettura) e, sulle pagine a fumetti, `balloon` (tipo, riquadro, forma, colore). Le unità hanno in più `item` per celle e voci di elenco.
+- **Formato snapshot**: la versione 2 sostituisce giudizio e riferimento con la sola nota; `cli_analyze --eval` salta gli snapshot senza riferimento.
+- **pdf.js**: i file in `src/assets/pdfjs/` vengono generati da `npm install` e non sono più nel repository.
+- **Finestra**: dimensione predefinita 1680 × 940 (era 1350 × 880).
+
+---
+
+## Privacy
+
+- L'OCR gira interamente sul computer: le immagini delle pagine non lasciano la macchina. La rete serve solo a scaricare i modelli la prima volta, dopo conferma.
+- **Traduci** invia a Google il testo dei paragrafi tradotti. **Pseudo** e **Importa** funzionano senza rete.
 
 ---
 
 ## Limiti noti
 
-- Le pagine fatte di elenchi "Etichetta: valore" senza punteggiatura (ad esempio i crediti) restano blocchi grandi.
-- Nei documenti senza soft hyphen, un composto reale spezzato a fine riga perde il trattino: senza un dizionario non si distingue da una sillabazione.
-- Le tabelle senza bordi non vengono riconosciute come tabelle.
-- Le pagine scansionate non sono supportate (nessun OCR).
+- L'OCR può sbagliare sulle voci d'indice con caratteri decorativi (per esempio un titolo e il numero attaccati senza puntini).
+- Il riconoscimento dei balloon fatica sulle pagine molto dense o con lettering dentro il disegno.
+- Le tabelle senza bordi vengono divise in celle in base agli spazi, ma senza riconoscere righe e colonne.
+- La traduzione gratuita di Google ha limiti di frequenza: se Google risponde "troppe richieste" (HTTP 429) la traduzione si ferma e va ripresa dopo qualche minuto.
 
 ---
 
@@ -134,15 +107,16 @@ Ordinamento topologico secondo le regole di Breuel, con le immagini come separat
 Per compilare ed effettuare il packaging dell'applicazione in modalità di produzione:
 
 ```powershell
-# Compilazione ed installazione delle dipendenze frontend
+# Dipendenze frontend (copia anche pdf.js in src/assets/pdfjs)
 npm install
 
-# Esecuzione dei test del motore di analisi
+# Test del motore di analisi
 npm test
 
-# Compilazione e creazione del pacchetto desktop definitivo (MSI / NSIS)
+# Pacchetto desktop (MSI / NSIS)
 npm run tauri build
 ```
 
-I pacchetti compilati e firmati verranno generati all'interno della cartella:
-`src-tauri/target/release/bundle/`
+I pacchetti vengono generati nella cartella `src-tauri/target/release/bundle/`.
+
+I modelli OCR non sono inclusi nel pacchetto: vengono scaricati al primo uso.

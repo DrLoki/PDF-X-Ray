@@ -4,7 +4,9 @@
 ![Vite](https://img.shields.io/badge/Vite-6.0-646CFF?logo=vite&logoColor=white)
 ![JavaScript](https://img.shields.io/badge/JavaScript-Vanilla-F7DF1E?logo=javascript&logoColor=black)
 
-An advanced desktop application built on **Tauri v2** and **Vanilla Web Technologies** designed to parse PDF documents, extract hierarchical bookmarks, inspect logical structure tags (Tagged PDF), and perform real-time **Recursive XY-CUT** layout decomposition.
+An advanced desktop application built on **Tauri v2** and **Vanilla Web Technologies** designed to parse PDF documents, extract hierarchical bookmarks, inspect logical structure tags (Tagged PDF), and perform real-time **Recursive XY-CUT** layout decomposition. Scanned pages and comics are read with an offline OCR, and the logical paragraphs can be translated over the original page.
+
+**Current version: 0.3.0** — see [`RELEASE.md`](RELEASE.md) for what is new.
 
 ---
 
@@ -38,13 +40,13 @@ An advanced desktop application built on **Tauri v2** and **Vanilla Web Technolo
    - Each logical paragraph is a translation unit (export: *Unità di traduzione · JSON*; import the same file with the `translation` fields filled, or `{ "par12": "…" }`).
    - **Traduci** translates with Google Translate in the free mode of GianoReader (same endpoint, limits and batching; the paragraph text is sent to Google, the request runs in the Rust backend): first the current page, then every page you open. Pick the target language next to the button. Translations are kept by paragraph text, so they survive the re-analyses of the background OCR.
    - The translated text is re-distributed over the original pieces of the paragraph (proportional to their length, cut at sentence/word boundaries) and fitted into each box. **Pseudo** generates a +30 % pseudo-translation to test the layout without a translation engine.
-   - The font of the translation follows the original (serif / sans / mono, a comic face on comics), or the one picked next to the language: a narrow face such as **Arial Narrow** fits longer translations without shrinking them; *Altro carattere…* takes the name of any installed font (fonts that are not installed are marked and replaced by a fallback). The choice is remembered and saved in the snapshots. Contents entries keep the page number at the right edge, the dots filling the space in between.
+   - The font of the translation follows the original (serif / sans / mono, a comic face on comics), or the one picked next to the language: a narrow face such as **Arial Narrow** fits longer translations without shrinking them; *Altro carattere…* takes the name of any installed font (fonts that are not installed are marked and replaced by a fallback). The choice is remembered and saved in the snapshots. Contents entries keep the page number at the right edge, the dots filling the space in between. Rotated text (vertical captions, margin credits) is translated in its own direction, the box turned like the original.
 
 7. **OCR for scanned pages**:
    - Pages without a text layer (scans, image-only pages) are detected automatically and recognised with **PaddleOCR PP-OCRv5** running in Rust on `rten`, entirely offline. The recognised lines feed the same layout pipeline as a text layer. Scans that already carry a Tesseract text layer (often poor) are detected too: the app asks whether to recognise them again with PaddleOCR or keep the layer.
    - **Lingua OCR**: Latin script (accents included), Japanese (vertical columns, furigana removed), Chinese (simplified and traditional) or Korean. *Automatica* takes it from ComicInfo.xml, the PDF metadata or the script of the title / file name; Japanese also sets right-to-left reading. Each language downloads its model once, after confirmation.
    - Override per document or per page (*Automatico* / *Strato di testo* / *OCR*); uncertain words are highlighted in the **Words** overlay. The current page is recognised first and can be read at once; the rest of the document is recognised in the background, following the page you are reading.
-   - The models (12 MB) are downloaded once, on first use and only after confirmation, then verified by SHA-256.
+   - The models (about 13 MB for Latin, 21 MB for Japanese / Chinese, 18 MB for Korean) are downloaded once per language, on first use and only after confirmation, then verified by SHA-256.
    - OCR snapshots save the image given to the engine and a reference transcription; `cli_analyze --eval-ocr` measures CER / WER of the current engine on them.
    - **Comics**: on scanned comic pages the panels and the text containers (speech balloons, narration boxes, free text, sound effects) are detected on the page image; each container becomes one translation unit, in comic reading order (left to right, or right to left for manga-style books). Detected automatically, or forced per document / page (*Fumetto*); `cli_analyze --eval-comic` scores comic snapshots.
    - The translation of a balloon replaces its lettering: the inside of the balloon is painted with its colour and the text is wrapped inside the balloon shape, shrinking when needed. The shape and colour of each balloon are exported with the segments (document JSON) for GianoReader.
@@ -106,12 +108,11 @@ npm.cmd run tauri dev
 ```
 
 ### Production Build
-Compile the application into a optimized, self-contained standalone desktop executable (`.exe` for Windows):
+Compile the application into an optimized, self-contained standalone desktop executable (`.exe` for Windows) and its installers (MSI / NSIS):
 ```powershell
 npm.cmd run tauri build
 ```
-The compiled binaries will be outputted under:
-`src-tauri/target/release/`
+The executable is written to `src-tauri/target/release/` and the installers to `src-tauri/target/release/bundle/`. The OCR models are not bundled: they are downloaded on first use.
 
 ---
 
