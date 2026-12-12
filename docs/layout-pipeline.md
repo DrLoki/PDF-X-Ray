@@ -224,6 +224,30 @@ ending with a full stop, is a `heading`. Bold *run-in* heads ("**Chapter 1.**
 This walks you…") stay in their paragraph because a row is bold only when
 ≥ 95 % of its characters are.
 
+**Tables and lists** (`list_items`). Rows that are not lines of a paragraph
+become one unit each (an *item*: translated on its own, never stitched), so
+the translation keeps the grid:
+
+- *table*: ≥ 3 rows, at least half split into cells by gaps ≥ 1 em, the
+  cells short against the block (median < 45 % of its width: two columns of
+  prose are not a table) → one unit per cell, row by row. A cell alone in
+  its row under a cell of the same column continues it when it starts in
+  lower case (or the cell above ends with a hyphen): wrapped cell text. A
+  block of one or two rows (a row cut apart from its table by XY-Cut) is
+  split into cells when they are ≥ 2 em apart in every row;
+- *contents page / index*: a row with a dot leader near its end
+  (`. . . . 47`, `....12, 31`) → one unit per row; a row in lower case
+  under a row without a leader continues it;
+- *list of short entries* (a table column cut apart, labels): most rows
+  end ≥ 25 % before the right edge and without punctuation, the median
+  row < 60 % of the longest, and fewer than 30 % of the rows run on (≥ 3
+  words, no punctuation, next row in lower case: prose wrapped around a
+  picture) → one unit per row, except a full row of words followed by a
+  row in lower case (a paragraph after the list).
+
+A paragraph with at most two letters of an alphabet (a cell "é", "ou", a
+number) is not translatable: a translator reads the letters as words.
+
 **Tagged pages** (≥ 70 % of the non-artifact text has an MCID): one unit per
 structure element in structure order; a `P` that continues in another column
 is a single unit with two segments.
@@ -250,7 +274,9 @@ the same thread when:
 * structure-tagged units are only stitched across pages (inside a page the
   structure tree already decided);
 * a lone short line in capitals (one row, not full width) is a title and is
-  never continued (OCR pages have no font to tell a heading from the body).
+  never continued (OCR pages have no font to tell a heading from the body);
+* two one-row units both without final punctuation are labels or cells cut
+  apart, not pieces of a sentence; table and list items are never stitched.
 
 Each `Join` records its kind (`column`, `page`, `box`), whether something was
 interrupted, and whether a hyphenated word was rebuilt.
@@ -262,7 +288,9 @@ characters each segment held in the original, cutting at word boundaries and
 preferring sentence boundaries within ±12 %. Each piece is drawn in an HTML
 box over its segment, with the original leading, weight, style and alignment,
 shrinking the font (down to 45 %) until it fits; boxes that still overflow
-are outlined in amber.
+are outlined in amber. A one-line left-aligned segment (a table cell, an
+index entry) first grows to the right into the free space, up to the next
+box on its row or the right edge of the page's text (`roomRight`).
 
 Each segment also carries its reading direction (`rot`: 0, 90, 180 or 270,
 the prevailing direction of its lines). For rotated segments the alignment is

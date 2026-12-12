@@ -234,10 +234,26 @@ export function pageBackground(canvas, box, zoom) {
  * `canvas` (the rendered page) gives the background of the boxes that are
  * not drawn inside a balloon shape.
  */
+/** Right edge a one-line box `b` may grow to: the nearest box starting to
+ * its right on the same row (2 pt before it), else the right edge of the
+ * page's text. */
+export function roomRight(b, boxes, textRight) {
+  let limit = textRight;
+  for (const o of boxes) {
+    if (o === b || o.x < b.x + b.w - 1) continue;
+    const overlap = Math.min(b.y + b.h, o.y + o.h) - Math.max(b.y, o.y);
+    if (overlap > 0.5 * Math.min(b.h, o.h)) limit = Math.min(limit, o.x - 2);
+  }
+  return Math.max(limit, b.x + b.w);
+}
+
 export function renderTranslationLayer(layer, doc, pieces, pageNum, zoom, selectedParaId, canvas = null) {
   layer.innerHTML = '';
   if (!doc || !pieces || pieces.size === 0) return { rendered: 0, shrunk: 0, overflow: 0 };
   let rendered = 0, shrunk = 0, overflow = 0;
+  // every text box of the page: the room a one-line translation may take
+  const boxes = doc.paragraphs.flatMap((p) => p.segments.filter((s) => s.pageNum === pageNum).map((s) => s.bounds));
+  const textRight = boxes.reduce((m, b) => Math.max(m, b.x + b.w), 0);
   for (const p of doc.paragraphs) {
     const parts = pieces.get(p.id);
     if (!parts) continue;
@@ -289,6 +305,16 @@ export function renderTranslationLayer(layer, doc, pieces, pageNum, zoom, select
       el.style.lineHeight = String(lh);
       el.textContent = text;
       layer.appendChild(el);
+      // a one-line cell or entry (tables, indexes) grows to the right into
+      // the free space, up to the next box on its row, before it shrinks
+      if (seg.lines.length === 1 && (seg.alignment === 'left' || seg.alignment === 'justify')) {
+        el.style.fontSize = seg.fontSize * zoom + 'px';
+        el.style.whiteSpace = 'nowrap';
+        const need = el.scrollWidth / zoom;
+        el.style.whiteSpace = '';
+        const room = roomRight(b, boxes, textRight);
+        if (need > b.w + 2 * pad) el.style.width = Math.min(need, room - b.x + pad) * zoom + 'px';
+      }
       const fs = fitText(el, seg.fontSize * zoom);
       rendered++;
       if (fs < seg.fontSize * zoom * 0.98) shrunk++;

@@ -34,6 +34,9 @@ pub struct Unit {
     pub first_bold: bool,
     pub last_bold: bool,
     pub tagged: bool,
+    /// A table cell or a list entry (index, contents): translated on its
+    /// own and never stitched.
+    pub item: bool,
 }
 
 struct Row {
@@ -165,7 +168,169 @@ fn unit_from_rows(page_idx: usize, leaf_idx: usize, rows: &[&Row], role: &'stati
         first_bold: first.bold,
         last_bold: last.bold,
         tagged: false,
+        item: false,
     }
+}
+
+/// Gap between two cells of a table row, in font sizes.
+const CELL_GAP: f32 = 1.0;
+
+/// A dot leader (". . . . 47", "....12, 31") near the end of the text: an
+/// entry of a contents page or an index.
+fn has_leader(text: &str) -> bool {
+    let chars: Vec<char> = text.trim_end().chars().collect();
+    let (mut dots, mut spaces) = (0, 0);
+    for (k, &c) in chars.iter().enumerate() {
+        match c {
+            '.' => {
+                dots += 1;
+                spaces = 0;
+            }
+            ' ' if dots > 0 && spaces == 0 => spaces = 1,
+            _ => {
+                if dots >= 4 && chars.len() - k <= 30 {
+                    return true;
+                }
+                (dots, spaces) = (0, 0);
+            }
+        }
+    }
+    false
+}
+
+/// Ends without punctuation: a label, a list entry, a table cell.
+fn open_end(text: &str) -> bool {
+    !text.trim_end().ends_with(['.', '!', '?', '…', ',', ';', ':', '-', '–', '—'])
+}
+
+/// The lines of a row split at gaps of `gap` font sizes (table cells),
+/// left to right.
+fn row_cells(lines: &[Line], r: &Row, gap: f32) -> Vec<Vec<usize>> {
+    let mut cells: Vec<Vec<usize>> = Vec::new();
+    let mut end = f32::NEG_INFINITY;
+    for &i in &r.idxs {
+        let b = &lines[i].fb;
+        match cells.last_mut() {
+            Some(c) if b.x - end < gap * r.fs => c.push(i),
+            _ => cells.push(vec![i]),
+        }
+        end = end.max(b.x1());
+    }
+    cells
+}
+
+/// Tables and lists, whose rows are not lines of a paragraph: the line
+/// groups to translate one by one, in reading order. `None` for running
+/// text.
+///
+/// - a **table**: in a block of one or two rows, cells ≥ 2 font sizes
+///   apart in every row; else ≥ 3 rows (half of them at least) split into cells by
+///   wide gaps, the cells short against the block (not two columns of
+///   prose): one item per cell, row by row; a cell under a cell of the
+///   same column in a row of its own continues it when it starts in lower
+///   case (or the cell above ends with a hyphen);
+/// - a **contents page / index**: ≥ 2 rows with a dot leader: one item per
+///   row; a row starting in lower case under a row without a leader
+///   continues it (a wrapped entry);
+/// - a **list of short entries**: most rows end well before the block's
+///   right edge and without punctuation, the typical row less than 60 % of
+///   the longest (a column of a table, labels; in prose most rows are as
+///   long as the longest, and its sentences run on from row to row in
+///   lower case); a full row of words followed by one in lower case is one
+///   entry.
+fn list_items(lines: &[Line], rows: &[Row]) -> Option<Vec<Vec<usize>>> {
+    let n = rows.len();
+    if n < 3 {
+        // a row or two of a table cut apart from the rest: cells far apart
+        let cells: Vec<Vec<Vec<usize>>> = rows.iter().map(|r| row_cells(lines, r, 2.0 * CELL_GAP)).collect();
+        return (n > 0 && cells.iter().all(|c| c.len() >= 2)).then(|| cells.into_iter().flatten().collect());
+    }
+    let left = rows.iter().map(|r| r.b.x).fold(f32::INFINITY, f32::min);
+    let right = rows.iter().map(|r| r.b.x1()).fold(f32::NEG_INFINITY, f32::max);
+    let width = (right - left).max(1.0);
+    let cells: Vec<Vec<Vec<usize>>> = rows.iter().map(|r| row_cells(lines, r, CELL_GAP)).collect();
+    let multi = cells.iter().filter(|c| c.len() >= 2).count();
+    let cell_w = |c: &[usize]| Bounds::union_all(c.iter().map(|&i| &lines[i].fb)).map(|b| b.w).unwrap_or(0.0);
+    if multi >= 3 && multi * 2 >= n {
+        let widths: Vec<f32> = cells.iter().flatten().map(|c| cell_w(c)).collect();
+        if median(widths).unwrap_or(width) < 0.45 * width {
+            let text = |c: &[usize]| crate::text::join_words(c.iter().map(|&i| lines[i].text.as_str()));
+            let bounds = |c: &[usize]| Bounds::union_all(c.iter().map(|&i| &lines[i].fb)).unwrap_or_default();
+            let mut items: Vec<Vec<usize>> = Vec::new();
+            // per column (by x overlap): the item holding its last cell
+            let mut prev_row: Vec<(Bounds, usize)> = Vec::new();
+            for row in &cells {
+                let mut this_row: Vec<(Bounds, usize)> = Vec::new();
+                for c in row {
+                    let b = bounds(c);
+                    let above = prev_row.iter().find(|(pb, _)| pb.h_overlap(&b) > 0.0).map(|&(_, k)| k);
+                    let cont = row.len() == 1
+                        && above.is_some_and(|k| {
+                            let t = text(&items[k]);
+                            !ends_terminal(&t) && (starts_lowercase(&text(c)) || trailing_hyphen(&t) != Hyphen::None)
+                        });
+                    match above {
+                        Some(k) if cont => {
+                            items[k].extend(c);
+                            this_row.push((b, k));
+                        }
+                        _ => {
+                            items.push(c.clone());
+                            this_row.push((b, items.len() - 1));
+                        }
+                    }
+                }
+                // a column without a cell in this row keeps its last item
+                for (pb, k) in &prev_row {
+                    if !this_row.iter().any(|(b, _)| b.h_overlap(pb) > 0.0) {
+                        this_row.push((*pb, *k));
+                    }
+                }
+                prev_row = this_row;
+            }
+            return Some(items);
+        }
+    }
+    let leaders: Vec<bool> = rows.iter().map(|r| has_leader(&r.text)).collect();
+    if leaders.iter().any(|&l| l) {
+        let mut items: Vec<Vec<usize>> = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            let cont = i > 0 && !leaders[i - 1] && starts_lowercase(&r.text) && !ends_terminal(&rows[i - 1].text);
+            match items.last_mut() {
+                Some(last) if cont => last.extend(&r.idxs),
+                _ => items.push(r.idxs.clone()),
+            }
+        }
+        return Some(items);
+    }
+    let fs = median(rows.iter().map(|r| r.fs).collect()).unwrap_or(10.0);
+    let short = rows[..n - 1].iter().filter(|r| r.b.x1() < right - (0.25 * width).max(fs)).count();
+    let open = rows.iter().filter(|r| open_end(&r.text)).count();
+    let max_w = rows.iter().map(|r| r.b.w).fold(0.0, f32::max);
+    let typical_w = median(rows.iter().map(|r| r.b.w).collect()).unwrap_or(max_w);
+    // a sentence running on: a row of several words without punctuation,
+    // the next starting in lower case (prose wrapped around a picture)
+    let words = |t: &str| t.split_whitespace().count();
+    let running = rows.windows(2).filter(|w| words(&w[0].text) >= 3 && open_end(&w[0].text) && starts_lowercase(&w[1].text)).count();
+    if short as f32 >= 0.7 * (n - 1) as f32 && open as f32 >= 0.8 * n as f32 && typical_w < 0.6 * max_w && running * 10 < n * 3 {
+        let mut items: Vec<Vec<usize>> = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            // a full row goes on in the next one (a paragraph after the list)
+            let p = (i > 0).then(|| &rows[i - 1]);
+            let cont = p.is_some_and(|p| {
+                p.b.x1() >= right - (0.25 * width).max(fs)
+                    && words(&p.text) >= 3
+                    && !ends_terminal(&p.text)
+                    && (starts_lowercase(&r.text) || trailing_hyphen(&p.text) != Hyphen::None)
+            });
+            match items.last_mut() {
+                Some(last) if cont => last.extend(&r.idxs),
+                _ => items.push(r.idxs.clone()),
+            }
+        }
+        return Some(items);
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -174,6 +339,29 @@ fn leaf_units(page_idx: usize, leaf_idx: usize, lines: &[Line], idxs: &[usize], 
         return Vec::new();
     }
     let rows = make_rows(lines, idxs);
+    if matches!(role, BODY | SIDEBAR | roles::TABLE) {
+        if let Some(items) = list_items(lines, &rows) {
+            let left = rows.iter().map(|r| r.b.x).fold(f32::INFINITY, f32::min);
+            let right = rows.iter().map(|r| r.b.x1()).fold(f32::NEG_INFINITY, f32::max);
+            let count = items.len();
+            return items
+                .into_iter()
+                .enumerate()
+                .map(|(k, item)| {
+                    let item_rows = make_rows(lines, &item);
+                    let rs: Vec<&Row> = item_rows.iter().collect();
+                    let mut u = unit_from_rows(page_idx, leaf_idx, &rs, role, left, right, rs.len(), drop_caps, keep_hard);
+                    u.first_in_block = k == 0;
+                    u.last_in_block = k + 1 == count;
+                    u.item = true;
+                    if u.role == BODY && looks_like_heading(&u, &rs, body_fs) {
+                        u.role = HEADING;
+                    }
+                    u
+                })
+                .collect();
+        }
+    }
     let splittable = matches!(role, BODY | SIDEBAR | roles::FOOTNOTE);
     let (ranges, left, right) = if splittable {
         split_paragraphs(&rows, drop_caps)
@@ -288,6 +476,7 @@ pub fn page_units(p: &PageFlowInput, body_fs: f32) -> Vec<Unit> {
                 first_bold: first.bold,
                 last_bold: last.bold,
                 tagged: true,
+                item: false,
             };
             if u.role == BODY && looks_like_heading(&u, &rows.iter().collect::<Vec<_>>(), body_fs) && srole.is_none() {
                 u.role = HEADING;
@@ -348,7 +537,7 @@ fn is_caps_line(text: &str) -> bool {
 
 /// Decide whether `next` continues the paragraph ending with `prev`.
 pub fn can_continue(prev: &Unit, next: &Unit) -> bool {
-    if !(prev.last_in_block && next.first_in_block) {
+    if !(prev.last_in_block && next.first_in_block) || prev.item || next.item {
         return false;
     }
     if prev.tagged && next.tagged && prev.page_idx == next.page_idx {
@@ -371,6 +560,11 @@ pub fn can_continue(prev: &Unit, next: &Unit) -> bool {
     // a lone short line in capitals is a title, even when its size does not
     // set it apart (OCR of a bold sans heading over a serif body)
     if prev.rows == 1 && !prev.last_line_full && is_caps_line(&prev.text) {
+        return false;
+    }
+    // two lone lines without punctuation: labels, cells of a table cut
+    // apart, not the pieces of a sentence
+    if prev.rows == 1 && next.rows == 1 && !hy && open_end(&prev.text) && open_end(&next.text) {
         return false;
     }
     if hy || starts_lowercase(&next.text) {

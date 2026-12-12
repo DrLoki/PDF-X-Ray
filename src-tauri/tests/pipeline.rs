@@ -351,3 +351,44 @@ fn segments_carry_their_rotation() {
     let cap = &find(&r, "First line").segments[0];
     assert_eq!(cap.alignment, "left");
 }
+
+// ---------------------------------------------------------------------------
+// Tables and lists: one paragraph per cell / entry
+// ---------------------------------------------------------------------------
+
+#[test]
+fn table_cells_and_contents_entries_are_translated_one_by_one() {
+    let mut items = vec![line("A guide to the sounds of the language, with a few rows of examples below.", 60.0, 60.0, 400.0, 10.0)];
+    // a borderless two-column table, one cell running on in lower case
+    let rows: [(&str, &str); 5] = [
+        ("a", "A as in FATHER"),
+        ("é", "A as in CAKE"),
+        ("c", "Before I or E, pronounce like S in SEE and"),
+        ("", "otherwise like K in KIN"),
+        ("ou", "OO as in BOOT"),
+    ];
+    for (k, (a, b)) in rows.iter().enumerate() {
+        let y = 100.0 + 15.6 * k as f32;
+        if !a.is_empty() {
+            items.push(line(a, 100.0, y, 10.0, 10.0));
+        }
+        items.push(line(b, 155.0, y, 6.0 * b.len() as f32, 10.0));
+    }
+    // a contents page: entries with dot leaders, sub-entries without
+    let toc = ["History of the City . . . . . . . . . . . . .1", "Historical Events (box)", "Getting There", "The Old Quarter . . . . . . . . . . . . . . .12", "Cities of the Dead"];
+    for (k, t) in toc.iter().enumerate() {
+        items.push(line(t, 60.0, 300.0 + 14.0 * k as f32, if t.contains('.') { 240.0 } else { 130.0 }, 10.0));
+    }
+    let r = analyze(&[page(1, items, vec![])]);
+    let texts: Vec<&str> = r.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    for t in ["a", "A as in FATHER", "é", "Before I or E, pronounce like S in SEE and otherwise like K in KIN", "ou", "OO as in BOOT"] {
+        assert!(texts.contains(&t), "{t:?} not a paragraph: {texts:#?}");
+    }
+    for t in toc {
+        assert!(texts.contains(&t), "{t:?} not a paragraph: {texts:#?}");
+    }
+    assert!(r.paragraphs.iter().all(|p| p.joins.is_empty()), "{texts:#?}");
+    // letters alone are labels, not words to translate
+    assert!(!find(&r, "é").translatable);
+    assert!(find(&r, "A as in FATHER").translatable);
+}

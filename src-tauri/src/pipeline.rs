@@ -240,7 +240,7 @@ pub fn analyze_document(pages: &[PageInput], opts: &AnalysisOptions) -> Document
             id,
             role: d.role.to_string(),
             text: d.text.clone(),
-            translatable: d.role != PAGE_NUMBER && d.role != DECORATION,
+            translatable: d.role != PAGE_NUMBER && d.role != DECORATION && !is_label(&d.text),
             segments,
             joins,
         });
@@ -287,3 +287,12 @@ pub fn analyze_document(pages: &[PageInput], opts: &AnalysisOptions) -> Document
         paragraphs,
     }
 }
+
+/// Text with at most two letters of an alphabet (a table cell "é", "ou",
+/// a number, a symbol): nothing to translate, and a translator would read
+/// the letters as words ("a" → "un"). Han, kana and hangul are words.
+fn is_label(text: &str) -> bool {
+    let letters: Vec<char> = text.chars().filter(|c| c.is_alphabetic()).collect();
+    letters.len() <= 2 && letters.iter().all(|&c| (c as u32) < 0x2E80)
+}
+
